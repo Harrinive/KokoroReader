@@ -1,26 +1,42 @@
 import Foundation
 import AVFoundation
 
-/// Low-latency PCM audio player built on `AVAudioEngine` + `AVAudioPlayerNode`.
-/// Provides sub-millisecond playback timing for synchronized word-level highlighting,
-/// clean pause/resume, and automatic recovery across macOS audio device changes.
+/// Low-latency PCM audio player built on `AVAudioEngine` -> `AVAudioPlayerNode` -> `AVAudioUnitTimePitch`.
+///
+/// Key audio engineering choices:
+/// 1. Pitch-preserving speed scaling via Apple's native `AVAudioUnitTimePitch` allows Kokoro to always
+///    synthesize at crisp 1.0x articulation (preventing Kokoro's high-speed duration compression &
+///    leading-silence trimmer from chopping short opening words like "The" / "In" / "But"), while also
+///    making speed adjustments take effect instantaneously mid-sentence without re-synthesizing.
+/// 2. Clean silence lead-in padding prevents macOS CoreAudio / Bluetooth (AirPods) output wake-up ramps
+///    from muffling or clipping the attack of the first word, while compensating `currentTime()` so
+///    word-level highlighting stays sub-millisecond synchronized.
 @MainActor
 public final class PCMAudioPlayer {
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
+    private let timePitch = AVAudioUnitTimePitch()
     private let inputFormat: AVAudioFormat
     private var configObserver: NSObjectProtocol?
 
     private var isPlayingBuffer = false
     private var isPausedState = false
-    private var currentDuration: Double = 0
+    private var isEngineWarm = false
+    private var currentContentDuration: Double = 0
+    private var currentLeadInSeconds: Double = 0
     private var currentToken: UUID?
     private var completionHandler: (() -> Void)?
 
     public init(sampleRate: Double = 24_000) {
         self.inputFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
+        timePitch.pitch = 0
+        timePitch.rate = 1.0
+        timePitch.overlap = 8.0
+
         engine.attach(playerNode)
-        engine.connect(playerNode, to: engine.mainMixerNode, format: inputFormat)
+        engine.attach(timePitch)
+        engine.connect(playerNode, to: timePitch, format: inputFormat)
+        engine.connect(timePitch, to: engine.mainMixerNode, format: inputFormat)
 
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
@@ -41,23 +57,51 @@ public final class PCMAudioPlayer {
         engine.stop()
     }
 
-    /// Play a single sentence's raw 16-bit signed little-endian mono PCM buffer.
-    /// Calls `onFinished` on the main actor once the audio finishes playing naturally (not on stop).
-    public func play(audio: SynthesizedAudio, onFinished: @escaping @MainActor () -> Void) throws {
-        stop()
+    /// Update pitch-preserving playback speed live (takes effect immediately even mid-sentence).
+    public func setPlaybackRate(_ rate: Double) {
+        let clamped = Float(min(4.0, max(0.25, rate)))
+        timePitch.rate = clamped
+    }
 
-        guard let buffer = makeFloatPCMBuffer(from: audio.pcmData, sampleRate: audio.sampleRate) else {
+    /// Play a single sentence's raw 16-bit signed little-endian mono PCM buffer at `playbackRate`.
+    /// Calls `onFinished` on the main actor once the audio finishes playing naturally (not on stop).
+    public func play(
+        audio: SynthesizedAudio,
+        playbackRate: Double = 1.0,
+        onFinished: @escaping @MainActor () -> Void
+    ) throws {
+        // Cancel any previous sentence's completion callback; keep track of whether audio output was already active
+        let wasAlreadyWarm = isEngineWarm && engine.isRunning
+        cancelCurrentPlayback(resetWarmState: false)
+
+        // Longer lead-in when waking CoreAudio / Bluetooth DAC from idle; short clean breath between sentences.
+        // Scale in source seconds so wall-clock lead-in remains ~90ms (cold) / ~30ms (warm) even at 2x speed.
+        let wallLeadIn: Double = wasAlreadyWarm ? 0.030 : 0.095
+        let clampedRate = min(4.0, max(0.25, playbackRate))
+        let sourceLeadIn = wallLeadIn * clampedRate
+        let wallTailPad: Double = 0.035
+        let sourceTailPad = wallTailPad * clampedRate
+
+        guard let buffer = makeFloatPCMBuffer(
+            from: audio.pcmData,
+            sampleRate: audio.sampleRate,
+            leadInSeconds: sourceLeadIn,
+            tailPadSeconds: sourceTailPad
+        ) else {
             onFinished()
             return
         }
 
+        timePitch.rate = Float(clampedRate)
         try ensureEngineRunning()
 
         let token = UUID()
         currentToken = token
-        currentDuration = audio.duration
+        currentContentDuration = audio.duration
+        currentLeadInSeconds = sourceLeadIn
         isPlayingBuffer = true
         isPausedState = false
+        isEngineWarm = true
         completionHandler = onFinished
 
         playerNode.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
@@ -70,7 +114,9 @@ public final class PCMAudioPlayer {
                 cb?()
             }
         }
-        playerNode.play()
+        if !playerNode.isPlaying {
+            playerNode.play()
+        }
     }
 
     public func pause() {
@@ -87,15 +133,11 @@ public final class PCMAudioPlayer {
     }
 
     public func stop() {
-        currentToken = nil
-        completionHandler = nil
-        isPlayingBuffer = false
-        isPausedState = false
-        currentDuration = 0
-        playerNode.stop()
+        cancelCurrentPlayback(resetWarmState: true)
     }
 
-    /// Current playback position in seconds within the active sentence buffer.
+    /// Current playback position in seconds within the active sentence's original Kokoro timeline
+    /// (excluding lead-in silence padding).
     public func currentTime() -> Double? {
         guard isPlayingBuffer,
               let nodeTime = playerNode.lastRenderTime,
@@ -104,11 +146,25 @@ public final class PCMAudioPlayer {
               playerTime.sampleRate > 0 else {
             return nil
         }
-        let t = Double(playerTime.sampleTime) / playerTime.sampleRate
-        return max(0, min(t, currentDuration))
+        let rawSeconds = Double(playerTime.sampleTime) / playerTime.sampleRate
+        let adjusted = rawSeconds - currentLeadInSeconds
+        return max(0, min(adjusted, currentContentDuration))
     }
 
     // MARK: - Helpers
+
+    private func cancelCurrentPlayback(resetWarmState: Bool) {
+        currentToken = nil
+        completionHandler = nil
+        isPlayingBuffer = false
+        isPausedState = false
+        currentContentDuration = 0
+        currentLeadInSeconds = 0
+        if resetWarmState {
+            isEngineWarm = false
+        }
+        playerNode.stop()
+    }
 
     private func ensureEngineRunning() throws {
         if !engine.isRunning {
@@ -118,8 +174,8 @@ public final class PCMAudioPlayer {
     }
 
     private func handleConfigurationChange() {
-        // Reconnect and restart engine if hardware output device changed (e.g., AirPods switch)
         let wasPlaying = isPlayingBuffer && !isPausedState
+        isEngineWarm = false
         if !engine.isRunning {
             try? engine.start()
         }
@@ -128,22 +184,50 @@ public final class PCMAudioPlayer {
         }
     }
 
-    private func makeFloatPCMBuffer(from pcm16Data: Data, sampleRate: Double) -> AVAudioPCMBuffer? {
+    private func makeFloatPCMBuffer(
+        from pcm16Data: Data,
+        sampleRate: Double,
+        leadInSeconds: Double,
+        tailPadSeconds: Double
+    ) -> AVAudioPCMBuffer? {
         let sampleCount = pcm16Data.count / MemoryLayout<Int16>.size
         guard sampleCount > 0 else { return nil }
 
+        let leadInFrames = max(0, Int((leadInSeconds * sampleRate).rounded()))
+        let tailFrames = max(0, Int((tailPadSeconds * sampleRate).rounded()))
+        let totalFrames = leadInFrames + sampleCount + tailFrames
+
         let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) ?? inputFormat
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sampleCount)),
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(totalFrames)),
               let channelData = buffer.floatChannelData?[0] else {
             return nil
         }
 
-        buffer.frameLength = AVAudioFrameCount(sampleCount)
+        buffer.frameLength = AVAudioFrameCount(totalFrames)
+
+        // Zero-fill lead-in and tail silence pads
+        if leadInFrames > 0 {
+            channelData.initialize(repeating: 0, count: leadInFrames)
+        }
+        if tailFrames > 0 {
+            (channelData + leadInFrames + sampleCount).initialize(repeating: 0, count: tailFrames)
+        }
+
+        // Convert Int16 PCM -> Float32 with a gentle 3ms anti-click fade on edges
+        let fadeSamples = min(sampleCount / 4, Int(0.003 * sampleRate))
         pcm16Data.withUnsafeBytes { rawBuffer in
             let int16Ptr = rawBuffer.bindMemory(to: Int16.self)
             let scale: Float = 1.0 / 32768.0
             for i in 0..<sampleCount {
-                channelData[i] = Float(Int16(littleEndian: int16Ptr[i])) * scale
+                var sample = Float(Int16(littleEndian: int16Ptr[i])) * scale
+                if fadeSamples > 0 {
+                    if i < fadeSamples {
+                        sample *= Float(i) / Float(fadeSamples)
+                    } else if i >= sampleCount - fadeSamples {
+                        sample *= Float(sampleCount - 1 - i) / Float(fadeSamples)
+                    }
+                }
+                channelData[leadInFrames + i] = sample
             }
         }
         return buffer

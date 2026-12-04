@@ -74,9 +74,14 @@ public final class ReadingEngine {
         transform(&settings)
         settings.save()
 
-        // If voice or speed changed mid-session, invalidate not-yet-played prefetched sentences
-        // so the updated parameters apply starting from the very next sentence.
-        if settings.voice != oldVoice || settings.speed != oldSpeed {
+        // Speed is applied live via pitch-preserving AVAudioUnitTimePitch, so changing speed
+        // takes effect immediately mid-sentence without invalidating prefetched 1.0x audio!
+        if settings.speed != oldSpeed {
+            audioPlayer.setPlaybackRate(settings.speed)
+        }
+
+        // If voice changed mid-session, invalidate not-yet-played prefetched sentences.
+        if settings.voice != oldVoice {
             let activeID = (currentIndex < queue.count) ? queue[currentIndex].id : nil
             for (id, task) in prefetchTasks where id != activeID {
                 task.cancel()
@@ -206,12 +211,14 @@ public final class ReadingEngine {
         playSentence(at: 0, generation: generation)
     }
 
-    private func playSentence(at index: Int, generation: Int) {
+    private func playSentence(at index: Int, generation: Int, resetAudioEngine: Bool = true) {
         guard generation == sessionGeneration, index < queue.count else { return }
 
         activePlaybackTask?.cancel()
         stopHighlightTimer()
-        audioPlayer.stop()
+        if resetAudioEngine {
+            audioPlayer.stop()
+        }
 
         currentIndex = index
         activeAlignedWords = []
@@ -247,7 +254,7 @@ public final class ReadingEngine {
                 self.emitSnapshot(activeWord: aligned.first)
                 self.startHighlightTimer()
 
-                try self.audioPlayer.play(audio: audio) { [weak self] in
+                try self.audioPlayer.play(audio: audio, playbackRate: self.settings.speed) { [weak self] in
                     guard let self = self, self.sessionGeneration == generation else { return }
                     self.handleSentenceFinished(completedIndex: index, generation: generation)
                 }
@@ -280,7 +287,7 @@ public final class ReadingEngine {
         }
 
         if nextIndex < queue.count {
-            playSentence(at: nextIndex, generation: generation)
+            playSentence(at: nextIndex, generation: generation, resetAudioEngine: false)
         } else {
             let msg = continuationStopReason?.userMessage
             stop(reason: msg)
@@ -323,7 +330,10 @@ public final class ReadingEngine {
 
     private func schedulePrefetch(forRange range: Range<Int>) {
         let voice = settings.voice
-        let speed = settings.speed
+        // Always synthesize at natural 1.0x speed so Kokoro's neural duration predictor and
+        // leading-silence trimmer never slur or chop the opening word (e.g. "The", "In", "But").
+        // Playback speed is applied cleanly in real time by `PCMAudioPlayer`'s `AVAudioUnitTimePitch`.
+        let synthesisSpeed = 1.0
         let provider = ttsProvider
         let aligner = wordAligner
 
@@ -332,7 +342,7 @@ public final class ReadingEngine {
             if prefetchTasks[unit.id] != nil { continue }
 
             prefetchTasks[unit.id] = Task.detached(priority: i == currentIndex ? .userInitiated : .utility) {
-                let audio = try await provider.synthesize(text: unit.spokenText, voice: voice, speed: speed)
+                let audio = try await provider.synthesize(text: unit.spokenText, voice: voice, speed: synthesisSpeed)
                 try Task.checkCancellation()
                 let aligned = aligner.align(displayText: unit.displayText, timestamps: audio.timestamps)
                 return (audio, aligned)

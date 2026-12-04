@@ -18,10 +18,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var isServiceHealthy: Bool? = nil
     private var lastState: SessionState = .idle
 
-    private static let speedPresets: [Double] = [0.75, 0.9, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0]
     private static let featuredVoiceIDs: [String] = [
         "af_heart", "af_bella", "af_nicole", "af_sky", "am_adam", "am_michael", "bf_emma", "bm_george"
     ]
+    private weak var speedValueButton: NSButton?
+    private weak var speedSlider: NSSlider?
 
     init(engine: ReadingEngine) {
         self.engine = engine
@@ -129,22 +130,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         voiceRoot.submenu = voiceMenu
         menu.addItem(voiceRoot)
 
-        // 4. Speed submenu
-        let speedMenu = NSMenu()
-        for spd in Self.speedPresets {
-            let item = NSMenuItem(
-                title: String(format: "%.2gx", spd),
-                action: #selector(selectSpeed(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = spd
-            item.state = abs(settings.speed - spd) < 0.01 ? .on : .off
-            speedMenu.addItem(item)
-        }
-        let speedRoot = NSMenuItem(title: String(format: "Speed: %.2gx", settings.speed), action: nil, keyEquivalent: "")
-        speedRoot.submenu = speedMenu
-        menu.addItem(speedRoot)
+        // 4. Top-level live Speed slider (instant real-time TimePitch adjustment)
+        let speedItem = NSMenuItem()
+        speedItem.view = makeSpeedSliderView(currentSpeed: settings.speed)
+        menu.addItem(speedItem)
 
         menu.addItem(.separator())
 
@@ -239,9 +228,71 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         engine?.updateSettings { $0.voice = id }
     }
 
-    @objc private func selectSpeed(_ sender: NSMenuItem) {
-        guard let spd = sender.representedObject as? Double else { return }
-        engine?.updateSettings { $0.speed = spd }
+    private func makeSpeedSliderView(currentSpeed: Double) -> NSView {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 248, height: 50))
+
+        let titleLabel = NSTextField(labelWithString: "Speed")
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = NSFont.menuFont(ofSize: 13)
+        titleLabel.textColor = .labelColor
+
+        let valueBtn = NSButton(title: formatSpeed(currentSpeed), target: self, action: #selector(resetSpeedToNormal))
+        valueBtn.translatesAutoresizingMaskIntoConstraints = false
+        valueBtn.isBordered = false
+        valueBtn.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+        valueBtn.contentTintColor = .secondaryLabelColor
+        valueBtn.toolTip = "Click to reset to 1.0x"
+        self.speedValueButton = valueBtn
+
+        let slider = NSSlider(
+            value: min(2.25, max(0.75, currentSpeed)),
+            minValue: 0.75,
+            maxValue: 2.25,
+            target: self,
+            action: #selector(speedSliderChanged(_:))
+        )
+        slider.translatesAutoresizingMaskIntoConstraints = false
+        slider.isContinuous = true
+        slider.numberOfTickMarks = 7 // 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25
+        slider.allowsTickMarkValuesOnly = false
+        slider.controlSize = .small
+        self.speedSlider = slider
+
+        container.addSubview(titleLabel)
+        container.addSubview(valueBtn)
+        container.addSubview(slider)
+
+        NSLayoutConstraint.activate([
+            titleLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            titleLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 5),
+
+            valueBtn.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            valueBtn.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+
+            slider.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            slider.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            slider.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
+            slider.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor, constant: -5)
+        ])
+
+        return container
+    }
+
+    private func formatSpeed(_ speed: Double) -> String {
+        String(format: "%.2fx", speed)
+    }
+
+    @objc private func speedSliderChanged(_ sender: NSSlider) {
+        // Snap smoothly to 0.05x steps (e.g. 1.00x, 1.05x, 1.10x, ..., 2.25x)
+        let stepped = (sender.doubleValue * 20.0).rounded() / 20.0
+        speedValueButton?.title = formatSpeed(stepped)
+        engine?.updateSettings { $0.speed = stepped }
+    }
+
+    @objc private func resetSpeedToNormal() {
+        speedSlider?.doubleValue = 1.0
+        speedValueButton?.title = formatSpeed(1.0)
+        engine?.updateSettings { $0.speed = 1.0 }
     }
 
     @objc private func toggleAutoContinue() {
