@@ -229,7 +229,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func makeSpeedSliderView(currentSpeed: Double) -> NSView {
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 248, height: 50))
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 50))
+        container.autoresizingMask = [.width]
 
         let titleLabel = NSTextField(labelWithString: "Speed")
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -262,15 +263,17 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         container.addSubview(valueBtn)
         container.addSubview(slider)
 
+        // Leading 25pt aligns with NSMenuItem titles (past the checkmark column);
+        // trailing -16pt aligns with right chevrons and shortcut glyphs.
         NSLayoutConstraint.activate([
-            titleLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            titleLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 25),
             titleLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 5),
 
-            valueBtn.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            valueBtn.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
             valueBtn.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
 
-            slider.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
-            slider.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            slider.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 25),
+            slider.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
             slider.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
             slider.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor, constant: -5)
         ])
