@@ -215,6 +215,88 @@ runSuite("ContentFilter & AX Geometry") {
 
     let appKit = AXHelpers.quartzToAppKitRect(CGRect(x: -85, y: -796, width: 12, height: 20), primaryScreenHeight: 982)
     expect(appKit == CGRect(x: -85, y: 1758, width: 12, height: 20), "Multi-monitor Quartz->AppKit conversion mismatch")
+
+    // Claude Desktop recognition & chat-boundary filtering
+    let claudeApp = CapturedAppInfo(pid: 3, bundleIdentifier: "com.anthropic.claudefordesktop", localizedName: "Claude")
+    expect(claudeApp.isChromiumOrElectron, "Claude Desktop should be recognized as Chromium/Electron")
+    let claudeToolbar = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXTimeGroup"),
+        AXNodeDescriptor(role: "AXToolbar")
+    ]
+    if case .skip = filter.evaluate(text: "2 days ago", ancestors: claudeToolbar, originAncestors: normalOrigin, appInfo: claudeApp, settings: .default) {
+        expect(true, "Claude message toolbar skipped")
+    } else {
+        expect(false, "Expected Claude AXToolbar to skip")
+    }
+    let claudeComposer = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXEmptyGroup"),
+        AXNodeDescriptor(role: "AXTextArea", roleDescription: "text entry area")
+    ]
+    expect(
+        filter.evaluate(text: "\u{FFFC}\n", ancestors: claudeComposer, originAncestors: normalOrigin, appInfo: claudeApp, settings: .default)
+            == .stop(.containerBoundaryReached),
+        "Claude composer AXTextArea should stop auto-continuation cleanly"
+    )
+
+    // Antigravity: inline <code> (`AXCodeStyleGroup` + `whitespace-pre-wrap`) must READ, not stop as a code block
+    let agApp = CapturedAppInfo(pid: 4, bundleIdentifier: "com.google.antigravity", localizedName: "Antigravity")
+    let inlineCodeAncestors = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXCodeStyleGroup", roleDescription: "code", domClasses: ["whitespace-pre-wrap"]),
+        AXNodeDescriptor(role: "AXGroup")
+    ]
+    expect(
+        filter.evaluate(text: "AXTabGroup 里。之前 ", ancestors: inlineCodeAncestors, originAncestors: normalOrigin, appInfo: agApp, settings: .default)
+            == .read,
+        "Inline code span (AXCodeStyleGroup + whitespace-pre-wrap) must NOT stop reading"
+    )
+
+    // Antigravity: message-end boundaries (.files-changed-header, AXFieldset, .agy-user-bubble, .surface-composer)
+    let filesChangedAncestors = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["flex", "files-changed-header"])
+    ]
+    expect(
+        filter.evaluate(text: "2 files changed", ancestors: filesChangedAncestors, originAncestors: normalOrigin, appInfo: agApp, settings: .default)
+            == .stop(.containerBoundaryReached),
+        "Antigravity .files-changed-header should stop auto-continuation"
+    )
+    let agComposerAncestors = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["pointer-events-none"]),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["surface-composer-card"])
+    ]
+    expect(
+        filter.evaluate(text: "Ask anything, @ to mention, / for actions", ancestors: agComposerAncestors, originAncestors: normalOrigin, appInfo: agApp, settings: .default)
+            == .stop(.containerBoundaryReached),
+        "Antigravity .surface-composer-card should stop auto-continuation"
+    )
+    let userBubbleAncestors = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["whitespace-pre-wrap", "select-text"]),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["agy-user-bubble"])
+    ]
+    expect(
+        filter.evaluate(text: "Next prompt", ancestors: userBubbleAncestors, originAncestors: normalOrigin, appInfo: agApp, settings: .default)
+            == .stop(.containerBoundaryReached),
+        "Stepping from assistant reply into .agy-user-bubble should stop cleanly"
+    )
+    expect(
+        filter.evaluate(text: "User prompt sentence two.", ancestors: userBubbleAncestors, originAncestors: userBubbleAncestors, appInfo: agApp, settings: .default)
+            == .read,
+        "Reading started inside .agy-user-bubble should continue reading within it"
+    )
+    let srOnlyStatus = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["sr-only"])
+    ]
+    if case .skip = filter.evaluate(text: "Hidden status", ancestors: srOnlyStatus, originAncestors: normalOrigin, appInfo: agApp, settings: .default) {
+        expect(true, ".sr-only status skipped")
+    } else {
+        expect(false, "Expected .sr-only chrome to be skipped")
+    }
 }
 
 print("\nSummary: \(passed) passed, \(failed) failed")

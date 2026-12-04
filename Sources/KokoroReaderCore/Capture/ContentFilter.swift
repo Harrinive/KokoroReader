@@ -77,13 +77,17 @@ public struct CodeBlockStopRule: ContentFilterRule {
         "view-lines",
         "cm-content",
         "chroma",
-        "syntax",
-        "whitespace-pre"    // Preformatted code blocks
+        "syntax"
+    ]
+
+    /// Exact-match classes for preformatted code blocks (must NOT substring-match Tailwind `whitespace-pre-wrap`,
+    /// which is used on inline `<code>` spans and chat prose bubbles).
+    private static let exactCodeClasses: Set<String> = [
+        "whitespace-pre"
     ]
 
     private static let codeRoles: Set<String> = [
-        "AXCode",
-        "AXCodeStyleGroup"
+        "AXCode"
     ]
 
     public init() {}
@@ -99,12 +103,16 @@ public struct CodeBlockStopRule: ContentFilterRule {
             if Self.codeRoles.contains(node.role) || Self.codeRoles.contains(node.subrole) {
                 return true
             }
-            if node.roleDescription.lowercased().contains("code") {
+            let roleDesc = node.roleDescription.lowercased()
+            if roleDesc.contains("code block") || roleDesc == "codeblock" {
                 return true
             }
             for cls in node.domClasses {
                 let lower = cls.lowercased()
                 if lower.hasPrefix("language-") || lower.hasPrefix("lang-") {
+                    return true
+                }
+                if Self.exactCodeClasses.contains(lower) {
                     return true
                 }
                 if Self.codeClassKeywords.contains(where: { lower.contains($0) }) {
@@ -132,7 +140,18 @@ public struct InputAreaStopRule: ContentFilterRule {
     ]
 
     private static let stopSubroles: Set<String> = [
-        "AXLandmarkContentInfo"  // HTML page <footer>
+        "AXLandmarkContentInfo", // HTML page <footer>
+        "AXFieldset"             // Message action/timestamp bar (Antigravity) & chat composer fieldset (Claude)
+    ]
+
+    /// Container classes marking chat composers, turn boundaries, or floating overlays
+    /// where auto-continuation out of an AI reply should stop cleanly.
+    private static let boundaryClasses: Set<String> = [
+        "surface-composer",
+        "surface-composer-card",
+        "files-changed-header",
+        "agy-user-bubble",
+        "agy-overlay"
     ]
 
     public init() {}
@@ -144,8 +163,10 @@ public struct InputAreaStopRule: ContentFilterRule {
         appInfo: CapturedAppInfo,
         settings: ReaderSettings
     ) -> ContentDecision? {
-        // Do not stop if the user ORIGINALLY started reading inside a text area (e.g., Notes / editor)
+        // Do not stop if the user ORIGINALLY started reading inside a text area or that same boundary class
         let startedInEditable = originAncestors.contains { Self.inputRoles.contains($0.role) }
+        let originClasses = Set(originAncestors.flatMap { $0.domClasses.map { $0.lowercased() } })
+        let startedInFieldset = originAncestors.contains { $0.subrole == "AXFieldset" }
         let insideArticle = ancestors.contains { $0.subrole == "AXDocumentArticle" }
 
         for node in ancestors {
@@ -154,8 +175,24 @@ public struct InputAreaStopRule: ContentFilterRule {
             }
             // Only treat <footer> as end-of-page when outside an article body (articles often have
             // inline author/tag footers between sections).
-            if !insideArticle && Self.stopSubroles.contains(node.subrole) {
+            if node.subrole == "AXLandmarkContentInfo" && !insideArticle {
                 return .stop(.containerBoundaryReached)
+            }
+            if node.subrole == "AXFieldset" && !startedInFieldset {
+                return .stop(.containerBoundaryReached)
+            }
+            for cls in node.domClasses {
+                let lower = cls.lowercased()
+                if Self.boundaryClasses.contains(lower) && !originClasses.contains(lower) {
+                    return .stop(.containerBoundaryReached)
+                }
+            }
+            // Stop at Antigravity turn-separator hidden headings ("You said", "Agent said", "Agent working")
+            if node.role == "AXHeading" && node.domClasses.contains(where: { $0.lowercased() == "sr-only" }) {
+                let trimmed = SentenceSegmenter.sanitizeForSpeech(text).lowercased()
+                if trimmed == "you said" || trimmed == "agent said" || trimmed == "agent working" {
+                    return .stop(.containerBoundaryReached)
+                }
             }
         }
         return nil
@@ -180,6 +217,11 @@ public struct UIChromeSkipRule: ContentFilterRule {
         "AXMenuBar"
     ]
 
+    private static let hiddenClasses: Set<String> = [
+        "sr-only",
+        "visually-hidden"
+    ]
+
     public init() {}
 
     public func evaluate(
@@ -195,6 +237,9 @@ public struct UIChromeSkipRule: ContentFilterRule {
             }
             if node.subrole == "AXLandmarkComplementary" || node.subrole == "AXLandmarkNavigation" {
                 return .skip(reason: "navigation/complementary chrome (\(node.subrole))")
+            }
+            if node.domClasses.contains(where: { Self.hiddenClasses.contains($0.lowercased()) }) {
+                return .skip(reason: "screen-reader-only chrome (.sr-only)")
             }
         }
         return nil

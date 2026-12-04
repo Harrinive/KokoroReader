@@ -29,7 +29,8 @@ public struct CapturedAppInfo: Equatable, Sendable {
             "com.tinyspeck.slackmacgap",
             "org.zotero",
             "com.cursor",
-            "com.google.antigravity"
+            "com.google.antigravity",
+            "com.anthropic.claudefordesktop"
         ]
         return knownPrefixes.contains { lower.hasPrefix($0) }
     }

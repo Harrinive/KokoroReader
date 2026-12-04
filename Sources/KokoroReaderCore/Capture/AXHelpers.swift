@@ -37,10 +37,47 @@ public enum AXHelpers {
         return AXIsProcessTrustedWithOptions(options)
     }
 
+    private static let frameworkCacheLock = NSLock()
+    private static var webFrameworkCache: [String: Bool] = [:]
+
+    /// Inspects the app bundle's `Contents/Frameworks` (cached per bundle ID) to detect
+    /// Electron / Chromium / CEF apps automatically without maintaining an exhaustive bundle list.
+    public static func hasEmbeddedWebFramework(appInfo: CapturedAppInfo) -> Bool {
+        let key = appInfo.bundleIdentifier.isEmpty ? "pid:\(appInfo.pid)" : appInfo.bundleIdentifier
+        frameworkCacheLock.lock()
+        if let cached = webFrameworkCache[key] {
+            frameworkCacheLock.unlock()
+            return cached
+        }
+        frameworkCacheLock.unlock()
+
+        var detected = false
+        if let bundleURL = NSRunningApplication(processIdentifier: appInfo.pid)?.bundleURL {
+            let frameworksDir = bundleURL.appendingPathComponent("Contents/Frameworks")
+            if let items = try? FileManager.default.contentsOfDirectory(atPath: frameworksDir.path) {
+                detected = items.contains { name in
+                    let lower = name.lowercased()
+                    return lower.contains("electron") || lower.contains("chromium") || lower.contains("cef")
+                }
+            }
+        }
+
+        if !appInfo.bundleIdentifier.isEmpty {
+            frameworkCacheLock.lock()
+            webFrameworkCache[key] = detected
+            frameworkCacheLock.unlock()
+        }
+        return detected
+    }
+
+    public static func isWebEngineApp(_ appInfo: CapturedAppInfo) -> Bool {
+        appInfo.isChromiumOrElectron || appInfo.isBrowser || hasEmbeddedWebFramework(appInfo: appInfo)
+    }
+
     /// Enable Chromium / Electron accessibility trees on demand so `AXSelectedTextMarkerRange`
-    /// and `AXBoundsForTextMarkerRange` become available in Chrome, Arc, and VS Code webviews.
+    /// and `AXBoundsForTextMarkerRange` become available in Chrome, Arc, VS Code, and Claude Desktop.
     public static func enableWebAccessibilityIfNeeded(appElement: AXUIElement, appInfo: CapturedAppInfo) {
-        if appInfo.isChromiumOrElectron || appInfo.isBrowser {
+        if isWebEngineApp(appInfo) {
             _ = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
             _ = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         }
@@ -55,9 +92,17 @@ public enum AXHelpers {
     }
 
     public static func copyParamAttr(_ element: AXUIElement, _ attr: String, param: CFTypeRef) -> CFTypeRef? {
+        copyParamAttrWithError(element, attr, param: param).1
+    }
+
+    public static func copyParamAttrWithError(
+        _ element: AXUIElement,
+        _ attr: String,
+        param: CFTypeRef
+    ) -> (AXError, CFTypeRef?) {
         var value: CFTypeRef?
         let err = AXUIElementCopyParameterizedAttributeValue(element, attr as CFString, param, &value)
-        return err == .success ? value : nil
+        return (err, err == .success ? value : nil)
     }
 
     public static func stringAttr(_ element: AXUIElement, _ attr: String) -> String? {
@@ -70,6 +115,11 @@ public enum AXHelpers {
 
     public static func elementAttr(_ element: AXUIElement, _ attr: String) -> AXUIElement? {
         asElement(copyAttr(element, attr))
+    }
+
+    public static func elementsAttr(_ element: AXUIElement, _ attr: String) -> [AXUIElement] {
+        guard let arr = copyAttr(element, attr) as? [AnyObject] else { return [] }
+        return arr.compactMap { asElement($0) }
     }
 
     public static func asElement(_ ref: CFTypeRef?) -> AXUIElement? {
@@ -105,7 +155,8 @@ public enum AXHelpers {
 
     public static func focusedWindowFrame(for pid: pid_t) -> CGRect? {
         let appEl = AXUIElementCreateApplication(pid)
-        guard let win = elementAttr(appEl, kAXFocusedWindowAttribute) else { return nil }
+        guard let win = elementAttr(appEl, kAXFocusedWindowAttribute)
+            ?? elementAttr(appEl, kAXMainWindowAttribute) else { return nil }
         if let frame = asRect(copyAttr(win, "AXFrame")) {
             return frame
         }
@@ -129,6 +180,35 @@ public enum AXHelpers {
             current = elementAttr(el, kAXParentAttribute)
         }
         return nil
+    }
+
+    /// Breadth-first search for `AXWebArea` containers inside a window's native view hierarchy.
+    /// Does not descend into an `AXWebArea`'s DOM children, keeping traversal fast (<5ms)
+    /// while reaching deeply nested Electron/Chromium `WebContentsView`s (e.g., Claude Desktop at depth 9).
+    public static func findWebAreas(in root: AXUIElement, maxDepth: Int = 16, maxNodes: Int = 250) -> [AXUIElement] {
+        var results: [AXUIElement] = []
+        var queue: [(AXUIElement, Int)] = [(root, 0)]
+        var head = 0
+        var visited = 0
+
+        while head < queue.count && visited < maxNodes {
+            let (el, depth) = queue[head]
+            head += 1
+            visited += 1
+
+            let role = stringAttr(el, kAXRoleAttribute) ?? ""
+            if role == "AXWebArea" {
+                results.append(el)
+                continue
+            }
+
+            if depth < maxDepth {
+                for child in elementsAttr(el, kAXChildrenAttribute).prefix(40) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return results
     }
 
     public static func descriptor(for element: AXUIElement) -> AXNodeDescriptor {
