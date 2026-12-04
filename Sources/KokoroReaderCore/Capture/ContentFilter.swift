@@ -1,0 +1,259 @@
+import Foundation
+
+public enum ContentDecision: Equatable, Sendable {
+    case read
+    case skip(reason: String)
+    case stop(ContinuationStopReason)
+}
+
+/// Pluggable rule evaluated during auto-continuation on each newly encountered paragraph/node.
+public protocol ContentFilterRule: Sendable {
+    var name: String { get }
+    func evaluate(
+        text: String,
+        ancestors: [AXNodeDescriptor],
+        originAncestors: [AXNodeDescriptor],
+        appInfo: CapturedAppInfo,
+        settings: ReaderSettings
+    ) -> ContentDecision?
+}
+
+/// Evaluates whether a newly stepped paragraph/block during auto-continuation should be read,
+/// skipped (UI chrome, buttons, embedded cards), or cleanly stop reading (code blocks, chat inputs, footers).
+public struct ContentFilter: Sendable {
+    public let rules: [ContentFilterRule]
+
+    public init(rules: [ContentFilterRule] = ContentFilter.defaultRules) {
+        self.rules = rules
+    }
+
+    public static let defaultRules: [ContentFilterRule] = [
+        CodeBlockStopRule(),
+        InputAreaStopRule(),
+        UIChromeSkipRule(),
+        EmbeddedCalloutSkipRule(),
+        EmptyOrNoiseSkipRule()
+    ]
+
+    public func evaluate(
+        text: String,
+        ancestors: [AXNodeDescriptor],
+        originAncestors: [AXNodeDescriptor],
+        appInfo: CapturedAppInfo,
+        settings: ReaderSettings
+    ) -> ContentDecision {
+        for rule in rules {
+            if let decision = rule.evaluate(
+                text: text,
+                ancestors: ancestors,
+                originAncestors: originAncestors,
+                appInfo: appInfo,
+                settings: settings
+            ) {
+                return decision
+            }
+        }
+        return .read
+    }
+}
+
+// MARK: - Built-In Rules
+
+/// Stops (or skips if `stopOnCodeBlock == false`) when entering a code block in VS Code AI chat,
+/// web pages, docs, or markdown renderers.
+public struct CodeBlockStopRule: ContentFilterRule {
+    public let name = "CodeBlockStopRule"
+
+    private static let codeClassKeywords: [String] = [
+        "md-code-surface",  // Antigravity / VS Code markdown code surface (confirmed via live AX probe)
+        "code-line",        // Antigravity / VS Code code line
+        "line-content",     // Code editor / markdown line wrapper
+        "code-block",
+        "codeblock",
+        "hljs",
+        "shiki",
+        "prism",
+        "monaco-editor",
+        "view-lines",
+        "cm-content",
+        "chroma",
+        "syntax",
+        "whitespace-pre"    // Preformatted code blocks
+    ]
+
+    private static let codeRoles: Set<String> = [
+        "AXCode",
+        "AXCodeStyleGroup"
+    ]
+
+    public init() {}
+
+    public func evaluate(
+        text: String,
+        ancestors: [AXNodeDescriptor],
+        originAncestors: [AXNodeDescriptor],
+        appInfo: CapturedAppInfo,
+        settings: ReaderSettings
+    ) -> ContentDecision? {
+        let isCodeNode = ancestors.contains { node in
+            if Self.codeRoles.contains(node.role) || Self.codeRoles.contains(node.subrole) {
+                return true
+            }
+            if node.roleDescription.lowercased().contains("code") {
+                return true
+            }
+            for cls in node.domClasses {
+                let lower = cls.lowercased()
+                if lower.hasPrefix("language-") || lower.hasPrefix("lang-") {
+                    return true
+                }
+                if Self.codeClassKeywords.contains(where: { lower.contains($0) }) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        guard isCodeNode else { return nil }
+        return settings.stopOnCodeBlock ? .stop(.codeBlockEncountered) : .skip(reason: "code block")
+    }
+}
+
+/// Stops cleanly when continuation walks out of the message stream into a chat input box
+/// (e.g., "Ask anything, @ to mention, / for actions" in VS Code AI chat) or footer/navigation landmark.
+public struct InputAreaStopRule: ContentFilterRule {
+    public let name = "InputAreaStopRule"
+
+    private static let inputRoles: Set<String> = [
+        "AXTextArea",
+        "AXTextField",
+        "AXComboBox",
+        "AXSearchField"
+    ]
+
+    private static let stopSubroles: Set<String> = [
+        "AXLandmarkContentInfo"  // HTML page <footer>
+    ]
+
+    public init() {}
+
+    public func evaluate(
+        text: String,
+        ancestors: [AXNodeDescriptor],
+        originAncestors: [AXNodeDescriptor],
+        appInfo: CapturedAppInfo,
+        settings: ReaderSettings
+    ) -> ContentDecision? {
+        // Do not stop if the user ORIGINALLY started reading inside a text area (e.g., Notes / editor)
+        let startedInEditable = originAncestors.contains { Self.inputRoles.contains($0.role) }
+        let insideArticle = ancestors.contains { $0.subrole == "AXDocumentArticle" }
+
+        for node in ancestors {
+            if !startedInEditable && Self.inputRoles.contains(node.role) {
+                return .stop(.containerBoundaryReached)
+            }
+            // Only treat <footer> as end-of-page when outside an article body (articles often have
+            // inline author/tag footers between sections).
+            if !insideArticle && Self.stopSubroles.contains(node.subrole) {
+                return .stop(.containerBoundaryReached)
+            }
+        }
+        return nil
+    }
+}
+
+/// Skips interactive UI chrome interleaved inside articles or AI responses (e.g., "See more" buttons,
+/// Copy/Edit action buttons, inline icons/images, toolbar chips).
+public struct UIChromeSkipRule: ContentFilterRule {
+    public let name = "UIChromeSkipRule"
+
+    private static let skipRoles: Set<String> = [
+        "AXButton",
+        "AXPopUpButton",
+        "AXMenuButton",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXToolbar",
+        "AXTabGroup",
+        "AXImage",
+        "AXMenu",
+        "AXMenuBar"
+    ]
+
+    public init() {}
+
+    public func evaluate(
+        text: String,
+        ancestors: [AXNodeDescriptor],
+        originAncestors: [AXNodeDescriptor],
+        appInfo: CapturedAppInfo,
+        settings: ReaderSettings
+    ) -> ContentDecision? {
+        for node in ancestors {
+            if Self.skipRoles.contains(node.role) {
+                return .skip(reason: "UI chrome (\(node.role))")
+            }
+            if node.subrole == "AXLandmarkComplementary" || node.subrole == "AXLandmarkNavigation" {
+                return .skip(reason: "navigation/complementary chrome (\(node.subrole))")
+            }
+        }
+        return nil
+    }
+}
+
+/// Skips embedded pull-out/recommended-article cards inside news articles
+/// (e.g., Nature's `.recommended.pull.pull--left` observed in live Safari probe).
+public struct EmbeddedCalloutSkipRule: ContentFilterRule {
+    public let name = "EmbeddedCalloutSkipRule"
+
+    private static let calloutClassTokens: [String] = [
+        "recommended",
+        "pull--left",
+        "pull--right",
+        "related-articles",
+        "advertisement",
+        "newsletter-signup"
+    ]
+
+    public init() {}
+
+    public func evaluate(
+        text: String,
+        ancestors: [AXNodeDescriptor],
+        originAncestors: [AXNodeDescriptor],
+        appInfo: CapturedAppInfo,
+        settings: ReaderSettings
+    ) -> ContentDecision? {
+        for node in ancestors {
+            for cls in node.domClasses {
+                let lower = cls.lowercased()
+                if Self.calloutClassTokens.contains(where: { lower.contains($0) }) {
+                    return .skip(reason: "embedded callout (.\(cls))")
+                }
+            }
+        }
+        return nil
+    }
+}
+
+/// Skips blank lines or pure `\u{FFFC}` / symbol-only fragments.
+public struct EmptyOrNoiseSkipRule: ContentFilterRule {
+    public let name = "EmptyOrNoiseSkipRule"
+
+    public init() {}
+
+    public func evaluate(
+        text: String,
+        ancestors: [AXNodeDescriptor],
+        originAncestors: [AXNodeDescriptor],
+        appInfo: CapturedAppInfo,
+        settings: ReaderSettings
+    ) -> ContentDecision? {
+        let cleaned = SentenceSegmenter.sanitizeForSpeech(text)
+        let hasAlnum = cleaned.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
+        if !hasAlnum {
+            return .skip(reason: "non-speakable whitespace/symbols")
+        }
+        return nil
+    }
+}

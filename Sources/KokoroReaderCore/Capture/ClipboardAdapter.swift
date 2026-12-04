@@ -1,0 +1,102 @@
+import Foundation
+import AppKit
+import CoreGraphics
+
+/// Universal fallback adapter that captures selected text from ANY macOS app via a transient
+/// `Cmd+C` keypress, restoring the user's previous clipboard contents immediately afterward.
+public struct ClipboardAdapter: DocumentAdapter {
+    public let name = "ClipboardAdapter"
+    public let priority = 10
+
+    private let segmenter: SentenceSegmenter
+
+    public init(segmenter: SentenceSegmenter = SentenceSegmenter()) {
+        self.segmenter = segmenter
+    }
+
+    public func canHandle(app: CapturedAppInfo) -> Bool {
+        true
+    }
+
+    public func captureSelection(app: CapturedAppInfo, settings: ReaderSettings) -> DocumentSession? {
+        let pasteboard = NSPasteboard.general
+        let savedItems = snapshotPasteboard(pasteboard)
+        let beforeCount = pasteboard.changeCount
+
+        postCommandC()
+
+        // Poll briefly for the target app to populate the pasteboard (typically 15–60ms)
+        var captured: String? = nil
+        let deadline = Date().addingTimeInterval(0.22)
+        while Date() < deadline {
+            if pasteboard.changeCount != beforeCount {
+                captured = pasteboard.string(forType: .string)
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.015)
+        }
+
+        // Restore original clipboard contents immediately so the user's clipboard is untouched
+        if pasteboard.changeCount != beforeCount {
+            restorePasteboard(pasteboard, items: savedItems)
+        }
+
+        guard let text = captured, !SentenceSegmenter.sanitizeForSpeech(text).isEmpty else {
+            return nil
+        }
+
+        let slices = segmenter.segment(text)
+        guard !slices.isEmpty else { return nil }
+
+        let units = slices.map { slice in
+            SentenceUnit(
+                displayText: slice.displayText,
+                spokenText: slice.spokenText,
+                anchor: nil,
+                isContinued: false
+            )
+        }
+        return StaticTextSession(appInfo: app, adapterName: name, initialSentences: units)
+    }
+
+    // MARK: - Helpers
+
+    private func postCommandC() {
+        let source = CGEventSource(stateID: .hidSystemState)
+        // Virtual keycode 8 = 'c'
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 8, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 8, keyDown: false) else {
+            return
+        }
+        keyDown.flags = .maskCommand
+        keyUp.flags = .maskCommand
+        keyDown.post(tap: .cghidEventTap)
+        keyUp.post(tap: .cghidEventTap)
+    }
+
+    private func snapshotPasteboard(_ pasteboard: NSPasteboard) -> [[NSPasteboard.PasteboardType: Data]] {
+        guard let items = pasteboard.pasteboardItems else { return [] }
+        return items.map { item in
+            var dict: [NSPasteboard.PasteboardType: Data] = [:]
+            for type in item.types {
+                if let data = item.data(forType: type) {
+                    dict[type] = data
+                }
+            }
+            return dict
+        }
+    }
+
+    private func restorePasteboard(_ pasteboard: NSPasteboard, items: [[NSPasteboard.PasteboardType: Data]]) {
+        pasteboard.clearContents()
+        guard !items.isEmpty else { return }
+        let restored: [NSPasteboardItem] = items.map { dict in
+            let item = NSPasteboardItem()
+            for (type, data) in dict {
+                item.setData(data, forType: type)
+            }
+            return item
+        }
+        pasteboard.writeObjects(restored)
+    }
+}

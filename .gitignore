@@ -1,0 +1,17 @@
+# Swift Package Manager & build artifacts
+.build/
+.swiftpm/
+build/
+Package.resolved
+
+# macOS / Xcode
+.DS_Store
+*.xcodeproj/
+*.xcworkspace/
+*.xcuserstate
+DerivedData/
+
+# Logs & temporary files
+*.log
+*.p12
+*.pem

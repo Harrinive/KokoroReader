@@ -1,0 +1,316 @@
+import AppKit
+import KokoroReaderCore
+
+/// Floating Apple Liquid Glass (`NSGlassEffectView` on macOS 26+, masked `NSVisualEffectView` fallback)
+/// karaoke subtitle & mini control bar (`nonactivatingPanel`).
+/// Automatically appears whenever in-place screen coordinates are unavailable, scrolled out of view,
+/// or when the user enables HUD mode. Never steals keyboard focus from the active app.
+@MainActor
+final class SubtitleHUDController {
+    private let panel: NSPanel
+    private let textField: NSTextField
+    private let statusLabel: NSTextField
+    private let playPauseButton: NSButton
+    private let speedButton: NSButton
+
+    var onTogglePause: (() -> Void)?
+    var onPrevious: (() -> Void)?
+    var onNext: (() -> Void)?
+    var onStop: (() -> Void)?
+    var onCycleSpeed: (() -> Void)?
+
+    private var hasUserDragged = false
+    private var toastHideTask: Task<Void, Never>?
+
+    init() {
+        let cardWidth: CGFloat = 680
+        let cardHeight: CGFloat = 108
+        let outerInset: CGFloat = 18 // Transparent breathing room for native Liquid Glass shadow
+        let panelWidth = cardWidth + outerInset * 2
+        let panelHeight = cardHeight + outerInset * 2
+
+        let p = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: panelHeight),
+            styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        p.isFloatingPanel = true
+        p.level = .floating
+        p.backgroundColor = .clear
+        p.isOpaque = false
+        // Disable WindowServer's rectangular backing shadow on macOS 26 so NSGlassEffectView's
+        // native rounded Liquid Glass shadow renders without white square corner artifacts.
+        if #available(macOS 26.0, *) {
+            p.hasShadow = false
+        } else {
+            p.hasShadow = true
+        }
+        p.isMovableByWindowBackground = true
+        p.hidesOnDeactivate = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        p.isReleasedWhenClosed = false
+        self.panel = p
+
+        // Transparent root container
+        let rootView = NSView(frame: NSRect(x: 0, y: 0, width: panelWidth, height: panelHeight))
+        rootView.wantsLayer = true
+        rootView.layer?.backgroundColor = NSColor.clear.cgColor
+
+        // Inner layout container holding all text & controls
+        let contentContainer = NSView(frame: NSRect(x: 0, y: 0, width: cardWidth, height: cardHeight))
+        contentContainer.autoresizingMask = [.width, .height]
+
+        // Sentence text label (wrapping, karaoke-highlighted via NSAttributedString)
+        let tf = NSTextField(wrappingLabelWithString: "")
+        tf.translatesAutoresizingMaskIntoConstraints = false
+        tf.maximumNumberOfLines = 3
+        tf.lineBreakMode = .byTruncatingTail
+        tf.alignment = .left
+        tf.isSelectable = false
+        tf.font = NSFont.systemFont(ofSize: 15, weight: .regular)
+        tf.textColor = .labelColor
+        self.textField = tf
+
+        // Subtle status tag on bottom left
+        let st = NSTextField(labelWithString: "KokoroReader")
+        st.translatesAutoresizingMaskIntoConstraints = false
+        st.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        st.textColor = .secondaryLabelColor
+        self.statusLabel = st
+
+        // Control buttons
+        let prevBtn = Self.makeSymbolButton(symbol: "backward.fill", tooltip: "Previous sentence")
+        let ppBtn = Self.makeSymbolButton(symbol: "pause.fill", tooltip: "Pause / Resume")
+        let nextBtn = Self.makeSymbolButton(symbol: "forward.fill", tooltip: "Next sentence")
+        let stopBtn = Self.makeSymbolButton(symbol: "xmark", tooltip: "Stop (⌥Esc)")
+
+        let spdBtn = NSButton(title: "1.0x", target: nil, action: nil)
+        spdBtn.translatesAutoresizingMaskIntoConstraints = false
+        spdBtn.bezelStyle = .inline
+        spdBtn.isBordered = false
+        spdBtn.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        spdBtn.contentTintColor = .secondaryLabelColor
+        spdBtn.toolTip = "Cycle speed"
+
+        self.playPauseButton = ppBtn
+        self.speedButton = spdBtn
+
+        let controlsStack = NSStackView(views: [prevBtn, ppBtn, nextBtn, spdBtn, stopBtn])
+        controlsStack.translatesAutoresizingMaskIntoConstraints = false
+        controlsStack.orientation = .horizontal
+        controlsStack.spacing = 10
+        controlsStack.alignment = .centerY
+
+        contentContainer.addSubview(tf)
+        contentContainer.addSubview(st)
+        contentContainer.addSubview(controlsStack)
+
+        NSLayoutConstraint.activate([
+            tf.topAnchor.constraint(equalTo: contentContainer.topAnchor, constant: 14),
+            tf.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor, constant: 18),
+            tf.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor, constant: -18),
+
+            st.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor, constant: 18),
+            st.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor, constant: -11),
+
+            controlsStack.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor, constant: -16),
+            controlsStack.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor, constant: -9),
+            st.trailingAnchor.constraint(lessThanOrEqualTo: controlsStack.leadingAnchor, constant: -12),
+            tf.bottomAnchor.constraint(lessThanOrEqualTo: controlsStack.topAnchor, constant: -8)
+        ])
+
+        // Native Apple Liquid Glass (macOS 26+) or properly masked vibrancy fallback (macOS 14-25)
+        let cornerRadius: CGFloat = 22
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: NSRect(
+                x: outerInset,
+                y: outerInset,
+                width: cardWidth,
+                height: cardHeight
+            ))
+            glass.translatesAutoresizingMaskIntoConstraints = false
+            glass.style = .regular
+            glass.cornerRadius = cornerRadius
+            glass.contentView = contentContainer
+
+            rootView.addSubview(glass)
+            NSLayoutConstraint.activate([
+                glass.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: outerInset),
+                glass.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -outerInset),
+                glass.topAnchor.constraint(equalTo: rootView.topAnchor, constant: outerInset),
+                glass.bottomAnchor.constraint(equalTo: rootView.bottomAnchor, constant: -outerInset)
+            ])
+        } else {
+            let blur = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: cardWidth, height: cardHeight))
+            blur.translatesAutoresizingMaskIntoConstraints = false
+            blur.material = .hudWindow
+            blur.blendingMode = .behindWindow
+            blur.state = .active
+            blur.maskImage = Self.makeRoundedMaskImage(cornerRadius: cornerRadius)
+
+            blur.addSubview(contentContainer)
+            rootView.addSubview(blur)
+            NSLayoutConstraint.activate([
+                blur.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+                blur.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+                blur.topAnchor.constraint(equalTo: rootView.topAnchor),
+                blur.bottomAnchor.constraint(equalTo: rootView.bottomAnchor)
+            ])
+        }
+
+        p.contentView = rootView
+
+        prevBtn.target = self
+        prevBtn.action = #selector(handlePrev)
+        ppBtn.target = self
+        ppBtn.action = #selector(handlePlayPause)
+        nextBtn.target = self
+        nextBtn.action = #selector(handleNext)
+        spdBtn.target = self
+        spdBtn.action = #selector(handleSpeed)
+        stopBtn.target = self
+        stopBtn.action = #selector(handleStop)
+
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification,
+            object: p,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.hasUserDragged = true
+            }
+        }
+    }
+
+    func show(snapshot: PlaybackSnapshot, speed: Double) {
+        toastHideTask?.cancel()
+        toastHideTask = nil
+
+        speedButton.title = String(format: "%.2gx", speed)
+
+        let isPaused = (snapshot.state == .paused)
+        let symName = isPaused ? "play.fill" : "pause.fill"
+        playPauseButton.image = NSImage(systemSymbolName: symName, accessibilityDescription: nil)
+
+        switch snapshot.state {
+        case .capturing:
+            statusLabel.stringValue = "Capturing selection..."
+        case .loading:
+            statusLabel.stringValue = "Rendering sentence #\(snapshot.sentenceIndex + 1)..."
+        case .speaking:
+            let suffix = (snapshot.sentence?.isContinued == true) ? " • Auto-continuing" : ""
+            statusLabel.stringValue = "Speaking #\(snapshot.sentenceIndex + 1)\(suffix)"
+        case .paused:
+            statusLabel.stringValue = "Paused • #\(snapshot.sentenceIndex + 1)"
+        case .error(let msg):
+            statusLabel.stringValue = "Error"
+            textField.stringValue = msg
+        case .idle:
+            hide()
+            return
+        }
+
+        if let sentence = snapshot.sentence {
+            textField.attributedStringValue = buildHighlightedAttributedString(
+                text: sentence.displayText,
+                activeRange: snapshot.activeWord?.sourceRange
+            )
+        }
+
+        positionIfNeeded()
+        panel.orderFrontRegardless()
+    }
+
+    func showTransientStatus(_ message: String) {
+        toastHideTask?.cancel()
+        statusLabel.stringValue = "KokoroReader"
+        textField.attributedStringValue = NSAttributedString(
+            string: message,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 14, weight: .medium),
+                .foregroundColor: NSColor.secondaryLabelColor
+            ]
+        )
+        positionIfNeeded()
+        panel.orderFrontRegardless()
+
+        toastHideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.panel.orderOut(nil)
+        }
+    }
+
+    func hide() {
+        toastHideTask?.cancel()
+        toastHideTask = nil
+        panel.orderOut(nil)
+    }
+
+    // MARK: - Styling & Positioning
+
+    private func buildHighlightedAttributedString(text: String, activeRange: NSRange?) -> NSAttributedString {
+        let baseAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 15, weight: .regular),
+            .foregroundColor: NSColor.labelColor.withAlphaComponent(0.90)
+        ]
+        let attr = NSMutableAttributedString(string: text, attributes: baseAttrs)
+
+        if let range = activeRange,
+           range.location >= 0,
+           range.length > 0,
+           range.location + range.length <= attr.length {
+            attr.addAttributes([
+                .backgroundColor: NSColor.systemOrange.withAlphaComponent(0.38),
+                .foregroundColor: NSColor.labelColor,
+                .font: NSFont.systemFont(ofSize: 15, weight: .semibold)
+            ], range: range)
+        }
+        return attr
+    }
+
+    private func positionIfNeeded() {
+        guard !hasUserDragged else { return }
+        let mouseLoc = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) }) ?? NSScreen.main
+        guard let visible = screen?.visibleFrame else { return }
+
+        let x = visible.midX - panel.frame.width / 2
+        let y = visible.minY + 24
+        panel.setFrameOrigin(NSPoint(x: x, y: y))
+    }
+
+    private static func makeRoundedMaskImage(cornerRadius: CGFloat) -> NSImage {
+        let edge = cornerRadius * 2 + 2
+        let image = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
+            let path = NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius)
+            NSColor.black.setFill()
+            path.fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: cornerRadius, left: cornerRadius, bottom: cornerRadius, right: cornerRadius)
+        image.resizingMode = .stretch
+        return image
+    }
+
+    private static func makeSymbolButton(symbol: String, tooltip: String) -> NSButton {
+        let btn = NSButton()
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        btn.isBordered = false
+        btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        btn.contentTintColor = .labelColor
+        btn.toolTip = tooltip
+        btn.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        btn.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        return btn
+    }
+
+    // MARK: - Actions
+
+    @objc private func handlePrev() { onPrevious?() }
+    @objc private func handlePlayPause() { onTogglePause?() }
+    @objc private func handleNext() { onNext?() }
+    @objc private func handleSpeed() { onCycleSpeed?() }
+    @objc private func handleStop() { onStop?() }
+}
