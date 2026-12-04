@@ -7,6 +7,7 @@ import KokoroReaderCore
 final class MenuBarController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
     private weak var engine: ReadingEngine?
+    private weak var highlightCoordinator: DualTrackHighlightCoordinator?
 
     private var availableVoices: [VoiceDescriptor] = [
         VoiceDescriptor(id: "af_heart", name: "af_heart"),
@@ -24,8 +25,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private weak var speedValueButton: NSButton?
     private weak var speedSlider: NSSlider?
 
-    init(engine: ReadingEngine) {
+    init(engine: ReadingEngine, highlightCoordinator: DualTrackHighlightCoordinator) {
         self.engine = engine
+        self.highlightCoordinator = highlightCoordinator
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
 
@@ -104,6 +106,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             let nextItem = NSMenuItem(title: "Next Sentence", action: #selector(nextSentenceAction), keyEquivalent: "")
             nextItem.target = self
             menu.addItem(nextItem)
+
+            let hudVisible = highlightCoordinator?.isHUDVisible ?? false
+            let hudTitle = hudVisible ? "Hide Subtitle Bar" : "Show Subtitle Bar"
+            let hudItem = NSMenuItem(title: hudTitle, action: #selector(toggleSubtitleBarAction), keyEquivalent: "")
+            hudItem.target = self
+            menu.addItem(hudItem)
         } else {
             let readItem = NSMenuItem(title: "Read Selection (⌥Esc)", action: #selector(toggleHotkeyAction), keyEquivalent: "")
             readItem.target = self
@@ -221,6 +229,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func togglePauseAction() { engine?.togglePauseResume() }
     @objc private func prevSentenceAction() { engine?.previousSentence() }
     @objc private func nextSentenceAction() { engine?.nextSentence() }
+    @objc private func toggleSubtitleBarAction() {
+        guard let coordinator = highlightCoordinator else { return }
+        if coordinator.isHUDVisible {
+            coordinator.dismissHUDForCurrentSession()
+        } else {
+            coordinator.showHUDForCurrentSession()
+        }
+    }
     @objc private func refreshAction() { refreshServiceAndVoices() }
 
     @objc private func selectVoice(_ sender: NSMenuItem) {

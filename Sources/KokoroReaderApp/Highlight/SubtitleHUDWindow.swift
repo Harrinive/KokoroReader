@@ -1,25 +1,50 @@
 import AppKit
 import KokoroReaderCore
 
+/// Custom `NSSlider` that responds on the first click inside a non-activating floating panel
+/// without triggering window dragging (`isMovableByWindowBackground`).
+private final class HUDInteractiveSlider: NSSlider {
+    private(set) var isTrackingDrag = false
+    var onDragEnded: (() -> Void)?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        isTrackingDrag = true
+        super.mouseDown(with: event)
+        isTrackingDrag = false
+        onDragEnded?()
+    }
+}
+
 /// Floating Apple Liquid Glass (`NSGlassEffectView` on macOS 26+, masked `NSVisualEffectView` fallback)
 /// karaoke subtitle & mini control bar (`nonactivatingPanel`).
 /// Automatically appears whenever in-place screen coordinates are unavailable, scrolled out of view,
 /// or when the user enables HUD mode. Never steals keyboard focus from the active app.
 @MainActor
 final class SubtitleHUDController {
+    private static let minSpeed: Double = 0.75
+    private static let maxSpeed: Double = 2.25
+
     private let panel: NSPanel
     private let textField: NSTextField
     private let statusLabel: NSTextField
     private let playPauseButton: NSButton
-    private let speedButton: NSButton
+    private let speedSlider: HUDInteractiveSlider
+    private let speedValueButton: NSButton
 
     var onTogglePause: (() -> Void)?
     var onPrevious: (() -> Void)?
     var onNext: (() -> Void)?
-    var onStop: (() -> Void)?
-    var onCycleSpeed: (() -> Void)?
+    var onDismiss: (() -> Void)?
+    var onSpeedChange: ((Double) -> Void)?
+
+    var isVisible: Bool { panel.isVisible }
 
     private var hasUserDragged = false
+    private var lastReportedSpeed: Double = 1.0
     private var toastHideTask: Task<Void, Never>?
 
     init() {
@@ -83,24 +108,42 @@ final class SubtitleHUDController {
         let prevBtn = Self.makeSymbolButton(symbol: "backward.fill", tooltip: "Previous sentence")
         let ppBtn = Self.makeSymbolButton(symbol: "pause.fill", tooltip: "Pause / Resume")
         let nextBtn = Self.makeSymbolButton(symbol: "forward.fill", tooltip: "Next sentence")
-        let stopBtn = Self.makeSymbolButton(symbol: "xmark", tooltip: "Stop (⌥Esc)")
+        let hideBtn = Self.makeSymbolButton(symbol: "xmark", tooltip: "Hide Subtitle Bar (keeps reading)")
 
-        let spdBtn = NSButton(title: "1.0x", target: nil, action: nil)
-        spdBtn.translatesAutoresizingMaskIntoConstraints = false
-        spdBtn.bezelStyle = .inline
-        spdBtn.isBordered = false
-        spdBtn.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
-        spdBtn.contentTintColor = .secondaryLabelColor
-        spdBtn.toolTip = "Cycle speed"
+        let slider = HUDInteractiveSlider(
+            value: 1.0,
+            minValue: Self.minSpeed,
+            maxValue: Self.maxSpeed,
+            target: nil,
+            action: nil
+        )
+        slider.translatesAutoresizingMaskIntoConstraints = false
+        slider.isContinuous = true
+        slider.controlSize = .small
+        slider.toolTip = "Reading speed (0.75x – 2.25x)"
+        slider.widthAnchor.constraint(equalToConstant: 108).isActive = true
+
+        let spdValueBtn = NSButton(title: Self.formatSpeed(1.0), target: nil, action: nil)
+        spdValueBtn.translatesAutoresizingMaskIntoConstraints = false
+        spdValueBtn.bezelStyle = .inline
+        spdValueBtn.isBordered = false
+        spdValueBtn.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        spdValueBtn.contentTintColor = .secondaryLabelColor
+        spdValueBtn.toolTip = "Click to reset speed to 1.0x"
+        spdValueBtn.widthAnchor.constraint(equalToConstant: 40).isActive = true
 
         self.playPauseButton = ppBtn
-        self.speedButton = spdBtn
+        self.speedSlider = slider
+        self.speedValueButton = spdValueBtn
 
-        let controlsStack = NSStackView(views: [prevBtn, ppBtn, nextBtn, spdBtn, stopBtn])
+        let controlsStack = NSStackView(views: [prevBtn, ppBtn, nextBtn, slider, spdValueBtn, hideBtn])
         controlsStack.translatesAutoresizingMaskIntoConstraints = false
         controlsStack.orientation = .horizontal
-        controlsStack.spacing = 10
+        controlsStack.spacing = 8
         controlsStack.alignment = .centerY
+        controlsStack.setCustomSpacing(14, after: nextBtn)
+        controlsStack.setCustomSpacing(6, after: slider)
+        controlsStack.setCustomSpacing(12, after: spdValueBtn)
 
         contentContainer.addSubview(tf)
         contentContainer.addSubview(st)
@@ -167,10 +210,15 @@ final class SubtitleHUDController {
         ppBtn.action = #selector(handlePlayPause)
         nextBtn.target = self
         nextBtn.action = #selector(handleNext)
-        spdBtn.target = self
-        spdBtn.action = #selector(handleSpeed)
-        stopBtn.target = self
-        stopBtn.action = #selector(handleStop)
+        slider.target = self
+        slider.action = #selector(handleSpeedSliderChanged(_:))
+        slider.onDragEnded = { [weak self] in
+            self?.snapSliderToCurrentStep()
+        }
+        spdValueBtn.target = self
+        spdValueBtn.action = #selector(handleResetSpeed)
+        hideBtn.target = self
+        hideBtn.action = #selector(handleDismiss)
 
         NotificationCenter.default.addObserver(
             forName: NSWindow.didMoveNotification,
@@ -187,7 +235,12 @@ final class SubtitleHUDController {
         toastHideTask?.cancel()
         toastHideTask = nil
 
-        speedButton.title = String(format: "%.2gx", speed)
+        if !speedSlider.isTrackingDrag {
+            let clamped = min(Self.maxSpeed, max(Self.minSpeed, speed))
+            speedSlider.doubleValue = clamped
+            speedValueButton.title = Self.formatSpeed(speed)
+            lastReportedSpeed = speed
+        }
 
         let isPaused = (snapshot.state == .paused)
         let symName = isPaused ? "play.fill" : "pause.fill"
@@ -306,11 +359,47 @@ final class SubtitleHUDController {
         return btn
     }
 
+    private static func formatSpeed(_ speed: Double) -> String {
+        String(format: "%.2fx", speed)
+    }
+
+    private static func quantizedSpeed(from rawValue: Double) -> Double {
+        let stepped = (rawValue * 20.0).rounded() / 20.0
+        return min(maxSpeed, max(minSpeed, stepped))
+    }
+
+    private func snapSliderToCurrentStep() {
+        let stepped = Self.quantizedSpeed(from: speedSlider.doubleValue)
+        speedSlider.doubleValue = stepped
+        speedValueButton.title = Self.formatSpeed(stepped)
+        if abs(stepped - lastReportedSpeed) >= 0.001 {
+            lastReportedSpeed = stepped
+            onSpeedChange?(stepped)
+        }
+    }
+
     // MARK: - Actions
 
     @objc private func handlePrev() { onPrevious?() }
     @objc private func handlePlayPause() { onTogglePause?() }
     @objc private func handleNext() { onNext?() }
-    @objc private func handleSpeed() { onCycleSpeed?() }
-    @objc private func handleStop() { onStop?() }
+
+    @objc private func handleSpeedSliderChanged(_ sender: NSSlider) {
+        let stepped = Self.quantizedSpeed(from: sender.doubleValue)
+        speedValueButton.title = Self.formatSpeed(stepped)
+        if abs(stepped - lastReportedSpeed) >= 0.001 {
+            lastReportedSpeed = stepped
+            onSpeedChange?(stepped)
+        }
+    }
+
+    @objc private func handleResetSpeed() {
+        let normal = 1.0
+        speedSlider.doubleValue = normal
+        speedValueButton.title = Self.formatSpeed(normal)
+        lastReportedSpeed = normal
+        onSpeedChange?(normal)
+    }
+
+    @objc private func handleDismiss() { onDismiss?() }
 }

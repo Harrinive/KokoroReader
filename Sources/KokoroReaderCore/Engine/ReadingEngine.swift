@@ -30,6 +30,7 @@ public final class ReadingEngine {
 
     // Highlight synchronization clock
     private var activeAlignedWords: [AlignedWord] = []
+    private var lastEmittedWord: AlignedWord?
     private var lastEmittedWordRange: NSRange?
     private var highlightTimer: Timer?
 
@@ -189,6 +190,7 @@ public final class ReadingEngine {
         continuationExhausted = false
         continuationStopReason = nil
         activeAlignedWords.removeAll()
+        lastEmittedWord = nil
         lastEmittedWordRange = nil
 
         if emitIdle {
@@ -222,6 +224,7 @@ public final class ReadingEngine {
 
         currentIndex = index
         activeAlignedWords = []
+        lastEmittedWord = nil
         lastEmittedWordRange = nil
         state = .loading
 
@@ -249,7 +252,8 @@ public final class ReadingEngine {
                 guard self.sessionGeneration == generation, !Task.isCancelled else { return }
 
                 self.activeAlignedWords = aligned
-                self.lastEmittedWordRange = nil
+                self.lastEmittedWord = aligned.first
+                self.lastEmittedWordRange = aligned.first?.sourceRange
                 self.state = .speaking
                 self.emitSnapshot(activeWord: aligned.first)
                 self.startHighlightTimer()
@@ -372,6 +376,7 @@ public final class ReadingEngine {
         guard state == .speaking, let t = audioPlayer.currentTime() else { return }
         guard let word = WordAligner.activeWord(at: t, in: activeAlignedWords) else { return }
         if lastEmittedWordRange != word.sourceRange {
+            lastEmittedWord = word
             lastEmittedWordRange = word.sourceRange
             emitSnapshot(activeWord: word)
         }
@@ -392,11 +397,12 @@ public final class ReadingEngine {
 
     private func currentSnapshot(activeWord: AlignedWord? = nil, stopReason: String? = nil) -> PlaybackSnapshot {
         let sentence = (currentIndex < queue.count) ? queue[currentIndex] : nil
+        let resolvedWord = activeWord ?? ((state == .speaking || state == .paused) ? lastEmittedWord : nil)
         return PlaybackSnapshot(
             state: state,
             sentence: sentence,
             sentenceIndex: currentIndex,
-            activeWord: activeWord,
+            activeWord: resolvedWord,
             sourceAppPID: activeSession?.appInfo.pid,
             stopReason: stopReason
         )

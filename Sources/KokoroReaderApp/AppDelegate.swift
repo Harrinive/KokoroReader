@@ -24,7 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
 
         highlightCoordinator = DualTrackHighlightCoordinator(engine: engine)
-        menuBarController = MenuBarController(engine: engine)
+        menuBarController = MenuBarController(engine: engine, highlightCoordinator: highlightCoordinator)
 
         engine.addObserver { [weak self] snapshot in
             self?.highlightCoordinator.handle(snapshot: snapshot)

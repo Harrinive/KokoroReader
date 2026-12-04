@@ -13,6 +13,11 @@ final class DualTrackHighlightCoordinator {
     private var cachedSentenceID: UUID?
     private var cachedSentenceLineRects: [CGRect] = []
     private var cachedWindowFrame: CGRect?
+    private var isHUDDismissedForSession = false
+    private var forceShowHUDForSession = false
+    private var lastHighlightMode: HighlightMode?
+
+    var isHUDVisible: Bool { hudController.isVisible }
 
     private var appSwitchObserver: NSObjectProtocol?
     private var scrollMonitor: Any?
@@ -40,9 +45,11 @@ final class DualTrackHighlightCoordinator {
         lastSnapshot = snapshot
         guard let engine = engine else { return }
 
-        // Handle idle / stop states
+        // Handle idle / stop states (reset per-session HUD dismissal so next read reopens it)
         if !snapshot.state.isActive {
             clearCaches()
+            isHUDDismissedForSession = false
+            forceShowHUDForSession = false
             overlayController.clear()
             if case .error(let msg) = snapshot.state {
                 hudController.showTransientStatus(msg)
@@ -54,10 +61,26 @@ final class DualTrackHighlightCoordinator {
             return
         }
 
+        // Starting a new reading session always restores default HUD visibility
+        if snapshot.state == .capturing {
+            isHUDDismissedForSession = false
+            forceShowHUDForSession = false
+        }
+
         let mode = engine.settings.highlightMode
+        if let prevMode = lastHighlightMode, prevMode != mode {
+            isHUDDismissedForSession = false
+            forceShowHUDForSession = false
+        }
+        lastHighlightMode = mode
+
         if mode == .off {
             overlayController.clear()
-            hudController.hide()
+            if forceShowHUDForSession && !isHUDDismissedForSession {
+                hudController.show(snapshot: snapshot, speed: engine.settings.speed)
+            } else {
+                hudController.hide()
+            }
             return
         }
 
@@ -80,23 +103,49 @@ final class DualTrackHighlightCoordinator {
         case .overlayWithHUDFallback:
             if hasOverlay {
                 overlayController.update(geometry: overlayGeometry)
-                hudController.hide()
+                if forceShowHUDForSession && !isHUDDismissedForSession {
+                    hudController.show(snapshot: snapshot, speed: engine.settings.speed)
+                } else {
+                    hudController.hide()
+                }
             } else {
                 overlayController.clear()
-                hudController.show(snapshot: snapshot, speed: engine.settings.speed)
+                showHUDIfAllowed(snapshot: snapshot, speed: engine.settings.speed)
             }
 
         case .overlayAndHUD:
             overlayController.update(geometry: hasOverlay ? overlayGeometry : nil)
-            hudController.show(snapshot: snapshot, speed: engine.settings.speed)
+            showHUDIfAllowed(snapshot: snapshot, speed: engine.settings.speed)
 
         case .hudOnly:
             overlayController.clear()
-            hudController.show(snapshot: snapshot, speed: engine.settings.speed)
+            showHUDIfAllowed(snapshot: snapshot, speed: engine.settings.speed)
 
         case .off:
             overlayController.clear()
             hudController.hide()
+        }
+    }
+
+    func dismissHUDForCurrentSession() {
+        isHUDDismissedForSession = true
+        forceShowHUDForSession = false
+        hudController.hide()
+    }
+
+    func showHUDForCurrentSession() {
+        isHUDDismissedForSession = false
+        forceShowHUDForSession = true
+        if let snap = lastSnapshot, snap.state.isActive {
+            handle(snapshot: snap)
+        }
+    }
+
+    private func showHUDIfAllowed(snapshot: PlaybackSnapshot, speed: Double) {
+        if isHUDDismissedForSession {
+            hudController.hide()
+        } else {
+            hudController.show(snapshot: snapshot, speed: speed)
         }
     }
 
@@ -175,15 +224,11 @@ final class DualTrackHighlightCoordinator {
         hudController.onNext = { [weak self] in
             self?.engine?.nextSentence()
         }
-        hudController.onStop = { [weak self] in
-            self?.engine?.stop()
+        hudController.onDismiss = { [weak self] in
+            self?.dismissHUDForCurrentSession()
         }
-        hudController.onCycleSpeed = { [weak self] in
-            guard let engine = self?.engine else { return }
-            let presets: [Double] = [0.85, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0]
-            let current = engine.settings.speed
-            let next = presets.first(where: { $0 > current + 0.01 }) ?? presets[0]
-            engine.updateSettings { $0.speed = next }
+        hudController.onSpeedChange = { [weak self] newSpeed in
+            self?.engine?.updateSettings { $0.speed = newSpeed }
         }
     }
 }
