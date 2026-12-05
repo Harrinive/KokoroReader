@@ -66,10 +66,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let settings = engine.settings
 
         // 1. Service & state header
+        let portLabel = URL(string: settings.baseURL)?.port.map { ":\($0)" } ?? ":8880"
         let serviceLabel: String
         switch isServiceHealthy {
-        case .some(true): serviceLabel = "Kokoro Service: Connected (:8890)"
-        case .some(false): serviceLabel = "Kokoro Service: Offline (:8890)"
+        case .some(true): serviceLabel = "Kokoro Service: Connected (\(portLabel))"
+        case .some(false): serviceLabel = "Kokoro Service: Offline (\(portLabel))"
         case .none: serviceLabel = "Kokoro Service: Checking..."
         }
         let headerItem = NSMenuItem(title: serviceLabel, action: nil, keyEquivalent: "")

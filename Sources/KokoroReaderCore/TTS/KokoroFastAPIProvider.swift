@@ -1,6 +1,6 @@
 import Foundation
 
-/// TTSProvider backed by a local `Kokoro-FastAPI` server (default `http://127.0.0.1:8890`).
+/// TTSProvider backed by a local `Kokoro-FastAPI` server (default `http://127.0.0.1:8880`).
 /// Uses `/dev/captioned_speech` with `response_format: "pcm"` (24 kHz mono Int16) and `stream: false`
 /// per sentence for minimal time-to-first-audio and exact sample-level word timestamps.
 public final class KokoroFastAPIProvider: TTSProvider, @unchecked Sendable {
@@ -18,7 +18,7 @@ public final class KokoroFastAPIProvider: TTSProvider, @unchecked Sendable {
         self.session = URLSession(configuration: config)
     }
 
-    public convenience init(baseURL: String = "http://127.0.0.1:8890") {
+    public convenience init(baseURL: String = "http://127.0.0.1:8880") {
         self.init(baseURLProvider: { baseURL })
     }
 

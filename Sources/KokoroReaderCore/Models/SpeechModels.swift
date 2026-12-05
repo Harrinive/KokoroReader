@@ -144,7 +144,7 @@ public struct ReaderSettings: Codable, Equatable, Sendable {
     public var lookaheadCount: Int
 
     public static let `default` = ReaderSettings(
-        baseURL: "http://127.0.0.1:8890",
+        baseURL: "http://127.0.0.1:8880",
         voice: "af_heart",
         speed: 1.0,
         autoContinue: true,

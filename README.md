@@ -20,7 +20,7 @@ Unlike clipboard-only TTS wrappers, KokoroReader integrates directly with macOS 
 ## Prerequisites
 - macOS 14.0+ (macOS 26.0+ for native Liquid Glass HUD)
 - Xcode Command Line Tools (`swiftc` / `swift`) — full Xcode is **not** required
-- A running local `Kokoro-FastAPI` server at `http://127.0.0.1:8890` (supporting `/dev/captioned_speech` and `/v1/audio/voices`)
+- A running local `Kokoro-FastAPI` server at `http://127.0.0.1:8880` (supporting `/dev/captioned_speech` and `/v1/audio/voices`)
 
 ## Quick Start
 ```bash
