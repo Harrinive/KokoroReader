@@ -59,6 +59,27 @@ runSuite("SentenceSegmenter") {
     expect(pdfSlices.count == 2, "Expected glued sentence split into 2, got \(pdfSlices.count): \(pdfSlices.map(\.displayText))")
     expect(pdfSlices.first?.displayText == "field.", "Glued first fragment mismatch")
     expect(pdfSlices.last?.spokenText == "Module-to-module quantum operation over superconducting cables.", "PDF de-hyphenation mismatch: \(pdfSlices.last?.spokenText ?? "")")
+
+    // Fast-start clause split for long opening sentences (>150 chars with natural clause punctuation)
+    let longOpening = "A world model is an internal simulator that predicts how an environment will evolve given past states and future actions, enabling an agent to plan ahead cleanly."
+    let openSlices = segmenter.segment(longOpening)
+    expect(openSlices.count == 1, "Expected 162-char sentence kept intact by default segmenter, got \(openSlices.count)")
+    if let first = openSlices.first {
+        let refined = segmenter.refineSliceForFastStart(first, in: longOpening, maxLength: 150)
+        expect(refined.count == 2, "Expected fast-start clause split into 2 parts, got \(refined.count)")
+        let nsOpen = longOpening as NSString
+        for part in refined {
+            expect(nsOpen.substring(with: part.utf16Range) == part.displayText, "Fast-start UTF-16 range mismatch")
+        }
+        expect((refined.first?.displayText.count ?? 999) <= 150, "Fast-start first clause should be <= 150 chars")
+    }
+
+    // Fast-start must NOT split mid-phrase if there is no clause punctuation
+    let unpunctuated = "This is a long opening sentence without any commas or semicolons anywhere inside it so it should remain a single natural clause up to the regular soft maximum limit."
+    if let first = segmenter.segment(unpunctuated).first {
+        let refined = segmenter.refineSliceForFastStart(first, in: unpunctuated, maxLength: 150)
+        expect(refined.count == 1, "Unpunctuated sentence should not be split mid-phrase by fast-start, got \(refined.count)")
+    }
 }
 
 // MARK: - 2. WordAligner
@@ -297,6 +318,116 @@ runSuite("ContentFilter & AX Geometry") {
     } else {
         expect(false, "Expected .sr-only chrome to be skipped")
     }
+}
+
+// MARK: - 4. ReadingEngine Serial Synthesis & Table Lookahead
+
+final class MockSerialTTSProvider: TTSProvider, @unchecked Sendable {
+    let displayName = "MockTTS"
+    private let lock = NSLock()
+    private var inFlight = 0
+    private(set) var maxInFlight = 0
+    private(set) var synthesizedTexts: [String] = []
+    private let delayNanos: UInt64
+    private let audioDurationSeconds: Double
+
+    init(delayMs: UInt64 = 40, audioDurationSeconds: Double = 0.6) {
+        self.delayNanos = delayMs * 1_000_000
+        self.audioDurationSeconds = audioDurationSeconds
+    }
+
+    func checkHealth() async -> Bool { true }
+    func fetchVoices() async throws -> [VoiceDescriptor] { [] }
+
+    func synthesize(text: String, voice: String, speed: Double) async throws -> SynthesizedAudio {
+        lock.withLock {
+            inFlight += 1
+            if inFlight > maxInFlight { maxInFlight = inFlight }
+            synthesizedTexts.append(text)
+        }
+        defer {
+            lock.withLock {
+                inFlight -= 1
+            }
+        }
+
+        try await Task.sleep(nanoseconds: delayNanos)
+        let samples = Int(24_000 * audioDurationSeconds)
+        let pcm = Data(count: samples * MemoryLayout<Int16>.size)
+        return SynthesizedAudio(
+            pcmData: pcm,
+            sampleRate: 24_000,
+            timestamps: [WordTimestamp(word: text, startTime: 0.0, endTime: audioDurationSeconds)]
+        )
+    }
+}
+
+final class MockTableSession: DocumentSession {
+    let appInfo = CapturedAppInfo(pid: 99, bundleIdentifier: "com.mock.test", localizedName: "Mock")
+    let adapterName = "MockAdapter"
+    let initialSentences: [SentenceUnit]
+    private var remainingCells: [String]
+
+    init(initial: [String], tableCells: [String]) {
+        self.initialSentences = initial.map { SentenceUnit(displayText: $0, spokenText: $0) }
+        self.remainingCells = tableCells
+    }
+
+    func fetchNextChunk(settings: ReaderSettings) -> NextChunkResult {
+        guard !remainingCells.isEmpty else { return .stopped(.endOfDocument) }
+        let next = remainingCells.removeFirst()
+        return .sentences([SentenceUnit(displayText: next, spokenText: next, isContinued: true)])
+    }
+}
+
+struct MockAdapter: DocumentAdapter {
+    let name = "MockAdapter"
+    let priority = 100
+    let session: DocumentSession
+    func canHandle(app: CapturedAppInfo) -> Bool { true }
+    func captureSelection(app: CapturedAppInfo, settings: ReaderSettings) -> DocumentSession? { session }
+}
+
+runSuite("ReadingEngine Serial Queue & Table Lookahead") {
+    let provider = MockSerialTTSProvider(delayMs: 35, audioDurationSeconds: 0.8)
+    let tableCells = [
+        "Video generator",
+        "World model",
+        "Goal",
+        "Pixels",
+        "Output",
+        "Conditioning",
+        "Latency"
+    ]
+    let session = MockTableSession(
+        initial: ["How they differ from video generators."],
+        tableCells: tableCells
+    )
+    let capture = CaptureManager(adapters: [MockAdapter(session: session)])
+    let doneSem = DispatchSemaphore(value: 0)
+
+    Task { @MainActor in
+        let engine = ReadingEngine(
+            settings: .default,
+            captureManager: capture,
+            ttsProvider: provider
+        )
+        engine.startCapturingAndReading()
+        // Wait ~500ms while sentence #0 plays (800ms) so background lookahead prefetches short table cells
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        engine.stop()
+        doneSem.signal()
+    }
+
+    // Pump main run loop so @MainActor tasks execute cleanly
+    let deadline = Date().addingTimeInterval(3.0)
+    while doneSem.wait(timeout: .now()) == .timedOut && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+
+    expect(provider.maxInFlight == 1, "TTS requests must be strictly serial (maxInFlight=1), got \(provider.maxInFlight)")
+    expect(provider.synthesizedTexts.first == "How they differ from video generators.", "First synthesized sentence mismatch: \(provider.synthesizedTexts.first ?? "nil")")
+    expect(provider.synthesizedTexts.count >= 5, "Short table cells should prefetch >2 units ahead (char-budget lookahead), got \(provider.synthesizedTexts.count): \(provider.synthesizedTexts)")
 }
 
 print("\nSummary: \(passed) passed, \(failed) failed")

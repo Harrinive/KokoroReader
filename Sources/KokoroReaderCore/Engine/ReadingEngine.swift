@@ -24,9 +24,25 @@ public final class ReadingEngine {
     private var continuationExhausted: Bool = false
     private var continuationStopReason: ContinuationStopReason?
 
-    // Producer-consumer prefetch cache keyed by SentenceUnit.id
-    private var prefetchTasks: [UUID: Task<(SynthesizedAudio, [AlignedWord]), Error>] = [:]
+    // Serial prioritized TTS synthesis pipeline (concurrency = 1 prevents Kokoro's single
+    // `_inference_lock` from starving sentence #0 behind speculative lookahead requests).
+    private static let targetLookaheadChars = 360
+    private static let maxLookaheadSentences = 8
+
+    private var audioCache: [UUID: (SynthesizedAudio, [AlignedWord])] = [:]
+    private var currentSynthesisUnitID: UUID?
+    private var currentSynthesisTask: Task<Void, Never>?
+    private var synthesisWaiters: [UUID: [(UUID, CheckedContinuation<(SynthesizedAudio, [AlignedWord]), Error>)]] = [:]
     private var activePlaybackTask: Task<Void, Never>?
+
+    // Dedicated serial background queue for AX continuation stepping so stale-cursor
+    // recovery or table transitions never block MainActor playback/highlighting.
+    private let continuationQueue = DispatchQueue(
+        label: "com.harry.kokororeader.continuation",
+        qos: .userInitiated
+    )
+    private var isFetchingContinuation: Bool = false
+    private var continuationWaiters: [CheckedContinuation<Void, Never>] = []
 
     // Highlight synchronization clock
     private var activeAlignedWords: [AlignedWord] = []
@@ -84,12 +100,16 @@ public final class ReadingEngine {
         // If voice changed mid-session, invalidate not-yet-played prefetched sentences.
         if settings.voice != oldVoice {
             let activeID = (currentIndex < queue.count) ? queue[currentIndex].id : nil
-            for (id, task) in prefetchTasks where id != activeID {
-                task.cancel()
-                prefetchTasks.removeValue(forKey: id)
+            for id in Array(audioCache.keys) where id != activeID {
+                audioCache.removeValue(forKey: id)
+            }
+            if let synthID = currentSynthesisUnitID, synthID != activeID {
+                currentSynthesisTask?.cancel()
+                currentSynthesisTask = nil
+                currentSynthesisUnitID = nil
             }
             if state == .speaking || state == .loading {
-                schedulePrefetch(from: currentIndex)
+                pumpSynthesisQueue(generation: sessionGeneration)
             }
         }
         emitSnapshot()
@@ -154,15 +174,31 @@ public final class ReadingEngine {
 
     public func nextSentence() {
         guard state.isActive, activeSession != nil else { return }
+        let gen = sessionGeneration
         let nextIdx = currentIndex + 1
-        if nextIdx >= queue.count {
-            _ = pullMoreSentencesIfNeeded()
+        if nextIdx < queue.count {
+            playSentence(at: nextIdx, generation: gen)
+            return
         }
-        guard nextIdx < queue.count else {
+        guard !continuationExhausted else {
             stop(reason: continuationStopReason?.userMessage ?? "End of content")
             return
         }
-        playSentence(at: nextIdx, generation: sessionGeneration)
+        activePlaybackTask?.cancel()
+        stopHighlightTimer()
+        audioPlayer.stop()
+        state = .loading
+        emitSnapshot()
+        activePlaybackTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            await self.waitForOneContinuationChunk(generation: gen)
+            guard self.sessionGeneration == gen, !Task.isCancelled else { return }
+            if nextIdx < self.queue.count {
+                self.playSentence(at: nextIdx, generation: gen)
+            } else {
+                self.stop(reason: self.continuationStopReason?.userMessage ?? "End of content")
+            }
+        }
     }
 
     public func previousSentence() {
@@ -176,10 +212,25 @@ public final class ReadingEngine {
         activePlaybackTask?.cancel()
         activePlaybackTask = nil
 
-        for task in prefetchTasks.values {
-            task.cancel()
+        currentSynthesisTask?.cancel()
+        currentSynthesisTask = nil
+        currentSynthesisUnitID = nil
+
+        let pendingSynthesis = synthesisWaiters
+        synthesisWaiters.removeAll()
+        for list in pendingSynthesis.values {
+            for (_, cont) in list {
+                cont.resume(throwing: CancellationError())
+            }
         }
-        prefetchTasks.removeAll()
+        audioCache.removeAll()
+
+        let pendingCont = continuationWaiters
+        continuationWaiters.removeAll()
+        for cont in pendingCont {
+            cont.resume()
+        }
+        isFetchingContinuation = false
 
         stopHighlightTimer()
         audioPlayer.stop()
@@ -226,29 +277,35 @@ public final class ReadingEngine {
         activeAlignedWords = []
         lastEmittedWord = nil
         lastEmittedWordRange = nil
-        state = .loading
 
         let sentence = queue[index]
-        emitSnapshot()
-
-        // Fire TTS synthesis for the CURRENT sentence immediately so time-to-first-audio is minimal,
-        // then lazily fetch lookahead paragraphs & prefetch upcoming sentences while sentence #0 renders.
-        schedulePrefetch(forRange: index..<(index + 1))
-
-        guard let task = prefetchTasks[sentence.id] else { return }
-
-        // Defer lookahead DOM stepping slightly onto the next run-loop tick so the first HTTP request
-        // is already in flight before any extra AX IPC occurs.
-        Task { @MainActor [weak self] in
-            guard let self = self, self.sessionGeneration == generation else { return }
-            self.ensureQueuedLookahead(from: index)
-            self.schedulePrefetch(from: index)
+        let isAlreadyCached = (audioCache[sentence.id] != nil)
+        if !isAlreadyCached {
+            state = .loading
         }
+
+        // 1. Fire TTS synthesis for the CURRENT sentence FIRST (before emitSnapshot / AX highlight
+        //    bounds queries) so HTTP #0 is already in flight on the GPU with zero contention.
+        pumpSynthesisQueue(generation: generation)
+
+        // 2. Silently prewarm AVAudioEngine while waiting for the first sentence's audio.
+        if index == 0 && !isAlreadyCached {
+            audioPlayer.prewarm()
+        }
+
+        // 3. Notify UI/highlighters while synthesis runs in parallel.
+        if !isAlreadyCached {
+            emitSnapshot()
+        }
+
+        // 4. Populate upcoming sentences on the background AX continuation queue so lookahead is
+        //    ready the instant sentence #0 finishes synthesizing (without firing competing HTTP calls).
+        ensureLookaheadQueuedAsync(from: index, generation: generation)
 
         activePlaybackTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
             do {
-                let (audio, aligned) = try await task.value
+                let (audio, aligned) = try await self.awaitSynthesized(for: sentence, generation: generation)
                 guard self.sessionGeneration == generation, !Task.isCancelled else { return }
 
                 self.activeAlignedWords = aligned
@@ -257,6 +314,9 @@ public final class ReadingEngine {
                 self.state = .speaking
                 self.emitSnapshot(activeWord: aligned.first)
                 self.startHighlightTimer()
+
+                // Current sentence is now playing: make sure serial background prefetch continues.
+                self.pumpSynthesisQueue(generation: generation)
 
                 try self.audioPlayer.play(audio: audio, playbackRate: self.settings.speed) { [weak self] in
                     guard let self = self, self.sessionGeneration == generation else { return }
@@ -282,57 +342,225 @@ public final class ReadingEngine {
         // Free audio cache for sentences well behind the playhead (keep previous 1 for instant Prev)
         if completedIndex >= 2 {
             let oldID = queue[completedIndex - 2].id
-            prefetchTasks.removeValue(forKey: oldID)
+            audioCache.removeValue(forKey: oldID)
         }
 
         let nextIndex = completedIndex + 1
-        if nextIndex >= queue.count {
-            _ = pullMoreSentencesIfNeeded()
-        }
-
         if nextIndex < queue.count {
             playSentence(at: nextIndex, generation: generation, resetAudioEngine: false)
-        } else {
+            return
+        }
+
+        guard !continuationExhausted else {
             let msg = continuationStopReason?.userMessage
             stop(reason: msg)
+            return
         }
-    }
 
-    private func ensureQueuedLookahead(from index: Int) {
-        let targetCount = index + 1 + max(1, settings.lookaheadCount)
-        while queue.count < targetCount && !continuationExhausted {
-            if !pullMoreSentencesIfNeeded() {
-                break
+        // Background AX continuation is still fetching the next paragraph; await it without blocking MainActor.
+        state = .loading
+        emitSnapshot()
+        activePlaybackTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            await self.waitForOneContinuationChunk(generation: generation)
+            guard self.sessionGeneration == generation, !Task.isCancelled else { return }
+            if nextIndex < self.queue.count {
+                self.playSentence(at: nextIndex, generation: generation, resetAudioEngine: false)
+            } else {
+                let msg = self.continuationStopReason?.userMessage
+                self.stop(reason: msg)
             }
         }
     }
 
-    @discardableResult
-    private func pullMoreSentencesIfNeeded() -> Bool {
-        guard settings.autoContinue, !continuationExhausted, let session = activeSession else {
+    // MARK: - Duration-Aware Lookahead & Background Continuation
+
+    private func lookaheadWindowEnd(from index: Int) -> Int {
+        guard index < queue.count else { return queue.count }
+        let minAhead = max(1, settings.lookaheadCount)
+        let maxAhead = max(minAhead, Self.maxLookaheadSentences)
+        let limit = min(queue.count, index + 1 + maxAhead)
+
+        var end = index + 1
+        var aheadCount = 0
+        var aheadChars = 0
+
+        while end < limit {
+            aheadCount += 1
+            aheadChars += queue[end].spokenText.count
+            end += 1
+            if aheadCount >= minAhead && aheadChars >= Self.targetLookaheadChars {
+                break
+            }
+        }
+        return end
+    }
+
+    private func needsMoreLookaheadFromSession(from index: Int) -> Bool {
+        guard settings.autoContinue, !continuationExhausted, activeSession != nil else {
             return false
         }
-        switch session.fetchNextChunk(settings: settings) {
-        case .sentences(let more) where !more.isEmpty:
-            queue.append(contentsOf: more)
-            return true
-        case .sentences:
-            continuationExhausted = true
-            continuationStopReason = .endOfDocument
-            return false
-        case .stopped(let reason):
-            continuationExhausted = true
-            continuationStopReason = reason
-            return false
+        let minAhead = max(1, settings.lookaheadCount)
+        let maxAhead = max(minAhead, Self.maxLookaheadSentences)
+        let aheadStart = index + 1
+        let aheadCount = max(0, queue.count - aheadStart)
+        if aheadCount >= maxAhead { return false }
+        if aheadCount < minAhead { return true }
+
+        var aheadChars = 0
+        for i in aheadStart..<queue.count {
+            aheadChars += queue[i].spokenText.count
+            if aheadChars >= Self.targetLookaheadChars {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func ensureLookaheadQueuedAsync(from index: Int, generation: Int) {
+        guard generation == sessionGeneration,
+              !isFetchingContinuation,
+              needsMoreLookaheadFromSession(from: index),
+              let session = activeSession else {
+            return
+        }
+
+        isFetchingContinuation = true
+        let currentSettings = settings
+        nonisolated(unsafe) let sessionRef = session
+
+        continuationQueue.async { [weak self] in
+            let result = sessionRef.fetchNextChunk(settings: currentSettings)
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.isFetchingContinuation = false
+
+                let waiters = self.continuationWaiters
+                self.continuationWaiters.removeAll()
+                defer {
+                    for cont in waiters {
+                        cont.resume()
+                    }
+                }
+
+                guard self.sessionGeneration == generation else { return }
+
+                switch result {
+                case .sentences(let more) where !more.isEmpty:
+                    self.queue.append(contentsOf: more)
+                    self.pumpSynthesisQueue(generation: generation)
+                    if self.needsMoreLookaheadFromSession(from: self.currentIndex) {
+                        self.ensureLookaheadQueuedAsync(from: self.currentIndex, generation: generation)
+                    }
+                case .sentences:
+                    self.continuationExhausted = true
+                    self.continuationStopReason = .endOfDocument
+                case .stopped(let reason):
+                    self.continuationExhausted = true
+                    self.continuationStopReason = reason
+                }
+            }
         }
     }
 
-    private func schedulePrefetch(from index: Int) {
-        let end = min(queue.count, index + 1 + max(0, settings.lookaheadCount))
-        schedulePrefetch(forRange: index..<end)
+    private func waitForOneContinuationChunk(generation: Int) async {
+        guard generation == sessionGeneration, !continuationExhausted else { return }
+        if !isFetchingContinuation {
+            ensureLookaheadQueuedAsync(from: currentIndex, generation: generation)
+        }
+        guard isFetchingContinuation else { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            if !isFetchingContinuation || sessionGeneration != generation {
+                cont.resume()
+            } else {
+                continuationWaiters.append(cont)
+            }
+        }
     }
 
-    private func schedulePrefetch(forRange range: Range<Int>) {
+    // MARK: - Serial Prioritized Synthesis Pump
+
+    private func awaitSynthesized(
+        for unit: SentenceUnit,
+        generation: Int
+    ) async throws -> (SynthesizedAudio, [AlignedWord]) {
+        if let cached = audioCache[unit.id] {
+            return cached
+        }
+        try Task.checkCancellation()
+
+        let waiterID = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                guard self.sessionGeneration == generation, !Task.isCancelled else {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                if let cached = self.audioCache[unit.id] {
+                    cont.resume(returning: cached)
+                    return
+                }
+                self.synthesisWaiters[unit.id, default: []].append((waiterID, cont))
+                self.pumpSynthesisQueue(generation: generation)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelSynthesisWaiter(unitID: unit.id, waiterID: waiterID)
+            }
+        }
+    }
+
+    private func cancelSynthesisWaiter(unitID: UUID, waiterID: UUID) {
+        guard var list = synthesisWaiters[unitID] else { return }
+        if let idx = list.firstIndex(where: { $0.0 == waiterID }) {
+            let (_, cont) = list.remove(at: idx)
+            if list.isEmpty {
+                synthesisWaiters.removeValue(forKey: unitID)
+            } else {
+                synthesisWaiters[unitID] = list
+            }
+            cont.resume(throwing: CancellationError())
+        }
+    }
+
+    private func pumpSynthesisQueue(generation: Int) {
+        guard generation == sessionGeneration,
+              activeSession != nil,
+              currentIndex < queue.count else {
+            return
+        }
+
+        let currentUnit = queue[currentIndex]
+
+        // Highest priority: current sentence MUST finish alone before any lookahead HTTP fires.
+        if audioCache[currentUnit.id] == nil {
+            if currentSynthesisUnitID == currentUnit.id && currentSynthesisTask != nil {
+                return
+            }
+            // Preempt any lower-priority lookahead synthesis (e.g. user pressed Next/Prev)
+            if currentSynthesisTask != nil {
+                currentSynthesisTask?.cancel()
+                currentSynthesisTask = nil
+                currentSynthesisUnitID = nil
+            }
+            startSynthesis(for: currentUnit, priority: .userInitiated, generation: generation)
+            return
+        }
+
+        // Current sentence is already cached/playing: synthesize at most ONE lookahead unit at a time.
+        guard currentSynthesisTask == nil else { return }
+
+        let windowEnd = lookaheadWindowEnd(from: currentIndex)
+        for i in (currentIndex + 1)..<windowEnd {
+            let unit = queue[i]
+            if audioCache[unit.id] == nil {
+                startSynthesis(for: unit, priority: .utility, generation: generation)
+                return
+            }
+        }
+    }
+
+    private func startSynthesis(for unit: SentenceUnit, priority: TaskPriority, generation: Int) {
         let voice = settings.voice
         // Always synthesize at natural 1.0x speed so Kokoro's neural duration predictor and
         // leading-silence trimmer never slur or chop the opening word (e.g. "The", "In", "But").
@@ -340,17 +568,62 @@ public final class ReadingEngine {
         let synthesisSpeed = 1.0
         let provider = ttsProvider
         let aligner = wordAligner
+        let unitID = unit.id
+        let spokenText = unit.spokenText
+        let displayText = unit.displayText
 
-        for i in range where i >= 0 && i < queue.count {
-            let unit = queue[i]
-            if prefetchTasks[unit.id] != nil { continue }
-
-            prefetchTasks[unit.id] = Task.detached(priority: i == currentIndex ? .userInitiated : .utility) {
-                let audio = try await provider.synthesize(text: unit.spokenText, voice: voice, speed: synthesisSpeed)
+        currentSynthesisUnitID = unitID
+        currentSynthesisTask = Task.detached(priority: priority) { [weak self] in
+            do {
+                let audio = try await provider.synthesize(text: spokenText, voice: voice, speed: synthesisSpeed)
                 try Task.checkCancellation()
-                let aligned = aligner.align(displayText: unit.displayText, timestamps: audio.timestamps)
-                return (audio, aligned)
+                let aligned = aligner.align(displayText: displayText, timestamps: audio.timestamps)
+                await MainActor.run { [weak self] in
+                    self?.finishSynthesis(unitID: unitID, generation: generation, result: .success((audio, aligned)))
+                }
+            } catch is CancellationError {
+                await MainActor.run { [weak self] in
+                    self?.finishSynthesis(unitID: unitID, generation: generation, result: .failure(CancellationError()))
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.finishSynthesis(unitID: unitID, generation: generation, result: .failure(error))
+                }
             }
+        }
+    }
+
+    private func finishSynthesis(
+        unitID: UUID,
+        generation: Int,
+        result: Result<(SynthesizedAudio, [AlignedWord]), Error>
+    ) {
+        guard generation == sessionGeneration, currentSynthesisUnitID == unitID else { return }
+        currentSynthesisTask = nil
+        currentSynthesisUnitID = nil
+
+        switch result {
+        case .success(let pair):
+            audioCache[unitID] = pair
+            if let waiters = synthesisWaiters.removeValue(forKey: unitID) {
+                for (_, cont) in waiters {
+                    cont.resume(returning: pair)
+                }
+            }
+            pumpSynthesisQueue(generation: generation)
+
+        case .failure(is CancellationError):
+            // Preempted or stopped; do not error the session.
+            return
+
+        case .failure(let error):
+            if let waiters = synthesisWaiters.removeValue(forKey: unitID), !waiters.isEmpty {
+                for (_, cont) in waiters {
+                    cont.resume(throwing: error)
+                }
+            }
+            // If this was a speculative lookahead failure, do not interrupt active playback;
+            // playback will retry cleanly if/when it reaches this sentence.
         }
     }
 

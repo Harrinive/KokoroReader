@@ -63,6 +63,13 @@ public final class PCMAudioPlayer {
         timePitch.rate = clamped
     }
 
+    /// Pre-initialize the audio graph silently while the first TTS request is in flight.
+    public func prewarm() {
+        if !engine.isRunning {
+            engine.prepare()
+        }
+    }
+
     /// Play a single sentence's raw 16-bit signed little-endian mono PCM buffer at `playbackRate`.
     /// Calls `onFinished` on the main actor once the audio finishes playing naturally (not on stop).
     public func play(

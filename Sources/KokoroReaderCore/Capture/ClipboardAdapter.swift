@@ -45,8 +45,12 @@ public struct ClipboardAdapter: DocumentAdapter {
             return nil
         }
 
-        let slices = segmenter.segment(text)
+        var slices = segmenter.segment(text)
         guard !slices.isEmpty else { return nil }
+        let fastFirst = segmenter.refineSliceForFastStart(slices[0], in: text)
+        if fastFirst.count > 1 {
+            slices.replaceSubrange(0...0, with: fastFirst)
+        }
 
         let units = slices.map { slice in
             SentenceUnit(

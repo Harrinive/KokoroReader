@@ -150,8 +150,12 @@ public struct TextRangeAdapter: DocumentAdapter {
             return nil
         }
 
-        let slices = segmenter.segment(selectedText)
+        var slices = segmenter.segment(selectedText)
         guard !slices.isEmpty else { return nil }
+        let fastFirst = segmenter.refineSliceForFastStart(slices[0], in: selectedText)
+        if fastFirst.count > 1 {
+            slices.replaceSubrange(0...0, with: fastFirst)
+        }
 
         let fullValue = AXHelpers.stringAttr(focused, kAXValueAttribute) ?? ""
         let selRange = AXHelpers.asRange(AXHelpers.copyAttr(focused, kAXSelectedTextRangeAttribute))
@@ -181,18 +185,23 @@ public struct TextRangeAdapter: DocumentAdapter {
 
                     var units: [SentenceUnit] = []
                     for idx in firstIdx...finalEndIdx {
-                        let slice = paraSlices[idx]
-                        units.append(SentenceUnit(
-                            displayText: slice.displayText,
-                            spokenText: slice.spokenText,
-                            anchor: TextRangeAnchor(
-                                element: focused,
-                                appPID: app.pid,
-                                baseUTF16Location: paraStart + slice.utf16Range.location,
-                                sentenceUTF16Length: slice.utf16Range.length
-                            ),
-                            isContinued: idx > lastTouchedIdx
-                        ))
+                        let baseSlice = paraSlices[idx]
+                        let refined = (idx == firstIdx)
+                            ? segmenter.refineSliceForFastStart(baseSlice, in: paraText)
+                            : [baseSlice]
+                        for slice in refined {
+                            units.append(SentenceUnit(
+                                displayText: slice.displayText,
+                                spokenText: slice.spokenText,
+                                anchor: TextRangeAnchor(
+                                    element: focused,
+                                    appPID: app.pid,
+                                    baseUTF16Location: paraStart + slice.utf16Range.location,
+                                    sentenceUTF16Length: slice.utf16Range.length
+                                ),
+                                isContinued: idx > lastTouchedIdx
+                            ))
+                        }
                     }
                     return TextRangeSession(
                         appInfo: app,

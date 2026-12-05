@@ -33,7 +33,7 @@ public struct SentenceSegmenter: Sendable {
         "apr.", "jun.", "jul.", "aug.", "sep.", "sept.", "oct.", "nov.", "dec."
     ]
 
-    public init(softMaxLength: Int = 320) {
+    public init(softMaxLength: Int = 200) {
         self.softMaxLength = softMaxLength
     }
 
@@ -87,6 +87,59 @@ public struct SentenceSegmenter: Sendable {
             slices.append(SentenceSlice(utf16Range: nsRange, displayText: display, spokenText: spoken))
         }
         return slices
+    }
+
+    /// Split an already-segmented first sentence at a natural clause boundary (`;`, `:`, `—`, `,`, `)`)
+    /// when it exceeds `maxLength` characters, so time-to-first-audio stays sub-second without
+    /// breaking mid-phrase. Preserves exact UTF-16 offsets into `sourceText`.
+    public func refineSliceForFastStart(
+        _ slice: SentenceSlice,
+        in sourceText: String,
+        maxLength: Int = 150
+    ) -> [SentenceSlice] {
+        guard slice.displayText.count > maxLength,
+              let fullRange = Range(slice.utf16Range, in: sourceText) else {
+            return [slice]
+        }
+
+        let minFirstLen = max(55, maxLength / 2)
+        guard sourceText.distance(from: fullRange.lowerBound, to: fullRange.upperBound) > maxLength else {
+            return [slice]
+        }
+
+        let searchStart = sourceText.index(fullRange.lowerBound, offsetBy: minFirstLen)
+        let target = sourceText.index(fullRange.lowerBound, offsetBy: maxLength)
+        let clausePunctuation: [Character] = [";", ":", "—", ",", ")"]
+
+        var splitIdx: String.Index? = nil
+        for punct in clausePunctuation {
+            if let found = sourceText[searchStart..<target].lastIndex(of: punct) {
+                let after = sourceText.index(after: found)
+                if after < fullRange.upperBound && sourceText[after].isWhitespace {
+                    // Only split if the remaining tail is also substantial (>= 20 chars)
+                    if sourceText.distance(from: after, to: fullRange.upperBound) >= 20 {
+                        splitIdx = after
+                        break
+                    }
+                }
+            }
+        }
+
+        guard let cut = splitIdx else { return [slice] }
+
+        var parts: [SentenceSlice] = []
+        for subRange in [fullRange.lowerBound..<cut, cut..<fullRange.upperBound] {
+            guard let trimmed = trimWhitespaceAndORC(sourceText, range: subRange) else { continue }
+            let display = String(sourceText[trimmed])
+            let spoken = Self.sanitizeForSpeech(display)
+            guard hasSpeakableContent(spoken) else { continue }
+            parts.append(SentenceSlice(
+                utf16Range: NSRange(trimmed, in: sourceText),
+                displayText: display,
+                spokenText: spoken
+            ))
+        }
+        return parts.count >= 2 ? parts : [slice]
     }
 
     // MARK: - Internal Helpers
