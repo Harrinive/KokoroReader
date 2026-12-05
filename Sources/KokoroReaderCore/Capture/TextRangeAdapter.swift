@@ -61,6 +61,7 @@ final class TextRangeSession: DocumentSession {
     let appInfo: CapturedAppInfo
     let adapterName = "TextRangeAdapter"
     let initialSentences: [SentenceUnit]
+    let selectionFingerprint: SelectionFingerprint?
 
     private let element: AXUIElement
     private let fullValueNS: NSString
@@ -72,6 +73,7 @@ final class TextRangeSession: DocumentSession {
         element: AXUIElement,
         fullValue: String,
         initialSentences: [SentenceUnit],
+        selectionFingerprint: SelectionFingerprint?,
         nextCursorUTF16: Int,
         segmenter: SentenceSegmenter
     ) {
@@ -79,6 +81,7 @@ final class TextRangeSession: DocumentSession {
         self.element = element
         self.fullValueNS = fullValue as NSString
         self.initialSentences = initialSentences
+        self.selectionFingerprint = selectionFingerprint
         self.cursorUTF16 = nextCursorUTF16
         self.segmenter = segmenter
     }
@@ -140,25 +143,51 @@ public struct TextRangeAdapter: DocumentAdapter {
     }
 
     public func captureSelection(app: CapturedAppInfo, settings: ReaderSettings) -> DocumentSession? {
+        if case .captured(let session) = probeSelection(app: app, settings: settings, existingFingerprint: nil) {
+            return session
+        }
+        return nil
+    }
+
+    public func probeSelection(
+        app: CapturedAppInfo,
+        settings: ReaderSettings,
+        existingFingerprint: SelectionFingerprint?
+    ) -> SelectionProbeResult {
         let appEl = AXUIElementCreateApplication(app.pid)
         guard let focused = AXHelpers.elementAttr(appEl, kAXFocusedUIElementAttribute) else {
-            return nil
+            return .unsupported
         }
 
-        guard let selectedText = AXHelpers.stringAttr(focused, kAXSelectedTextAttribute),
+        let rawSelectedText = AXHelpers.stringAttr(focused, kAXSelectedTextAttribute)
+        let selRange = AXHelpers.asRange(AXHelpers.copyAttr(focused, kAXSelectedTextRangeAttribute))
+
+        guard let selectedText = rawSelectedText,
               !SentenceSegmenter.sanitizeForSpeech(selectedText).isEmpty else {
-            return nil
+            if rawSelectedText != nil || selRange != nil {
+                return .confirmedEmpty
+            }
+            return .unsupported
+        }
+
+        let fingerprint = SelectionFingerprint(
+            appPID: app.pid,
+            bundleIdentifier: app.bundleIdentifier,
+            rawText: selectedText,
+            utf16Range: selRange.map { NSRange(location: $0.location, length: $0.length) }
+        )
+        if let existing = existingFingerprint, existing == fingerprint {
+            return .unchanged
         }
 
         var slices = segmenter.segment(selectedText)
-        guard !slices.isEmpty else { return nil }
+        guard !slices.isEmpty else { return .confirmedEmpty }
         let fastFirst = segmenter.refineSliceForFastStart(slices[0], in: selectedText)
         if fastFirst.count > 1 {
             slices.replaceSubrange(0...0, with: fastFirst)
         }
 
         let fullValue = AXHelpers.stringAttr(focused, kAXValueAttribute) ?? ""
-        let selRange = AXHelpers.asRange(AXHelpers.copyAttr(focused, kAXSelectedTextRangeAttribute))
 
         if !fullValue.isEmpty, let r = selRange, r.location >= 0, r.length > 0 {
             let fullNS = fullValue as NSString
@@ -203,14 +232,15 @@ public struct TextRangeAdapter: DocumentAdapter {
                             ))
                         }
                     }
-                    return TextRangeSession(
+                    return .captured(TextRangeSession(
                         appInfo: app,
                         element: focused,
                         fullValue: fullValue,
                         initialSentences: units,
+                        selectionFingerprint: fingerprint,
                         nextCursorUTF16: paraEnd,
                         segmenter: segmenter
-                    )
+                    ))
                 }
 
                 let units = slices.map { slice in
@@ -226,14 +256,15 @@ public struct TextRangeAdapter: DocumentAdapter {
                         isContinued: false
                     )
                 }
-                return TextRangeSession(
+                return .captured(TextRangeSession(
                     appInfo: app,
                     element: focused,
                     fullValue: fullValue,
                     initialSentences: units,
+                    selectionFingerprint: fingerprint,
                     nextCursorUTF16: r.location + r.length,
                     segmenter: segmenter
-                )
+                ))
             }
         }
 
@@ -241,7 +272,12 @@ public struct TextRangeAdapter: DocumentAdapter {
         let units = slices.map { slice in
             SentenceUnit(displayText: slice.displayText, spokenText: slice.spokenText, anchor: nil, isContinued: false)
         }
-        return StaticTextSession(appInfo: app, adapterName: name, initialSentences: units)
+        return .captured(StaticTextSession(
+            appInfo: app,
+            adapterName: name,
+            initialSentences: units,
+            selectionFingerprint: fingerprint
+        ))
     }
 }
 
@@ -250,11 +286,18 @@ final class StaticTextSession: DocumentSession {
     let appInfo: CapturedAppInfo
     let adapterName: String
     let initialSentences: [SentenceUnit]
+    let selectionFingerprint: SelectionFingerprint?
 
-    init(appInfo: CapturedAppInfo, adapterName: String, initialSentences: [SentenceUnit]) {
+    init(
+        appInfo: CapturedAppInfo,
+        adapterName: String,
+        initialSentences: [SentenceUnit],
+        selectionFingerprint: SelectionFingerprint? = nil
+    ) {
         self.appInfo = appInfo
         self.adapterName = adapterName
         self.initialSentences = initialSentences
+        self.selectionFingerprint = selectionFingerprint
     }
 
     func fetchNextChunk(settings: ReaderSettings) -> NextChunkResult {

@@ -61,6 +61,15 @@ final class DualTrackHighlightCoordinator {
             return
         }
 
+        // Handle paused state: hide overlay and HUD immediately so screen stays uncluttered,
+        // while preserving per-session HUD visibility preferences for when playback resumes.
+        if snapshot.state == .paused {
+            clearCaches()
+            overlayController.clear()
+            hudController.hide()
+            return
+        }
+
         // Starting a new reading session always restores default HUD visibility
         if snapshot.state == .capturing {
             isHUDDismissedForSession = false

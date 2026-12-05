@@ -22,6 +22,7 @@ public final class PCMAudioPlayer {
     private var isPlayingBuffer = false
     private var isPausedState = false
     private var isEngineWarm = false
+    private var configChangedWhilePaused = false
     private var currentContentDuration: Double = 0
     private var currentLeadInSeconds: Double = 0
     private var currentToken: UUID?
@@ -109,11 +110,18 @@ public final class PCMAudioPlayer {
         isPlayingBuffer = true
         isPausedState = false
         isEngineWarm = true
+        configChangedWhilePaused = false
         completionHandler = onFinished
 
         playerNode.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
             Task { @MainActor in
                 guard let self = self, self.currentToken == token else { return }
+                if self.isPausedState {
+                    // CoreAudio flushed the scheduled buffer during a route change while paused;
+                    // mark for clean replay on resume instead of advancing sentences in the background.
+                    self.configChangedWhilePaused = true
+                    return
+                }
                 self.isPlayingBuffer = false
                 self.isPausedState = false
                 let cb = self.completionHandler
@@ -130,13 +138,26 @@ public final class PCMAudioPlayer {
         guard isPlayingBuffer, !isPausedState else { return }
         playerNode.pause()
         isPausedState = true
+        if engine.isRunning {
+            engine.pause()
+        }
+        isEngineWarm = false
     }
 
-    public func resume() {
-        guard isPlayingBuffer, isPausedState else { return }
-        try? ensureEngineRunning()
-        playerNode.play()
-        isPausedState = false
+    /// Resumes a paused buffer. Returns `false` if audio hardware changed while paused
+    /// or no resumable buffer is loaded, allowing callers to replay the sentence cleanly.
+    @discardableResult
+    public func resume() -> Bool {
+        guard isPlayingBuffer, isPausedState, !configChangedWhilePaused else { return false }
+        do {
+            try ensureEngineRunning()
+            playerNode.play()
+            isPausedState = false
+            isEngineWarm = true
+            return true
+        } catch {
+            return false
+        }
     }
 
     public func stop() {
@@ -165,12 +186,16 @@ public final class PCMAudioPlayer {
         completionHandler = nil
         isPlayingBuffer = false
         isPausedState = false
+        configChangedWhilePaused = false
         currentContentDuration = 0
         currentLeadInSeconds = 0
+        playerNode.stop()
         if resetWarmState {
             isEngineWarm = false
+            if engine.isRunning {
+                engine.pause()
+            }
         }
-        playerNode.stop()
     }
 
     private func ensureEngineRunning() throws {
@@ -181,12 +206,17 @@ public final class PCMAudioPlayer {
     }
 
     private func handleConfigurationChange() {
-        let wasPlaying = isPlayingBuffer && !isPausedState
-        isEngineWarm = false
-        if !engine.isRunning {
-            try? engine.start()
+        if isPausedState {
+            configChangedWhilePaused = true
+            isEngineWarm = false
+            return
         }
+        let wasPlaying = isPlayingBuffer
+        isEngineWarm = false
         if wasPlaying {
+            if !engine.isRunning {
+                try? engine.start()
+            }
             playerNode.play()
         }
     }

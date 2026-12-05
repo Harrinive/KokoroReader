@@ -169,6 +169,7 @@ final class TextMarkerSession: DocumentSession {
     let appInfo: CapturedAppInfo
     let adapterName = "TextMarkerAdapter"
     let initialSentences: [SentenceUnit]
+    let selectionFingerprint: SelectionFingerprint?
 
     private var targetElement: AXUIElement
     private let segmenter: SentenceSegmenter
@@ -187,6 +188,7 @@ final class TextMarkerSession: DocumentSession {
         appInfo: CapturedAppInfo,
         targetElement: AXUIElement,
         initialSentences: [SentenceUnit],
+        selectionFingerprint: SelectionFingerprint?,
         endMarker: AXTextMarker,
         originAncestors: [AXNodeDescriptor],
         segmenter: SentenceSegmenter,
@@ -195,6 +197,7 @@ final class TextMarkerSession: DocumentSession {
         self.appInfo = appInfo
         self.targetElement = targetElement
         self.initialSentences = initialSentences
+        self.selectionFingerprint = selectionFingerprint
         self.cursorMarker = endMarker
         self.lastCommittedText = Self.normalizeForMatch(initialSentences.last?.displayText ?? "")
         self.previousCommittedText = initialSentences.count >= 2
@@ -528,6 +531,17 @@ public struct TextMarkerAdapter: DocumentAdapter {
     }
 
     public func captureSelection(app: CapturedAppInfo, settings: ReaderSettings) -> DocumentSession? {
+        if case .captured(let session) = probeSelection(app: app, settings: settings, existingFingerprint: nil) {
+            return session
+        }
+        return nil
+    }
+
+    public func probeSelection(
+        app: CapturedAppInfo,
+        settings: ReaderSettings,
+        existingFingerprint: SelectionFingerprint?
+    ) -> SelectionProbeResult {
         let appEl = AXUIElementCreateApplication(app.pid)
 
         // Enable Chromium/Electron accessibility tree on demand
@@ -548,7 +562,19 @@ public struct TextMarkerAdapter: DocumentAdapter {
             }
         }
 
-        guard let (target, markerRange, rawSelection, targetSource) = resolution.match else { return nil }
+        guard let (target, markerRange, rawSelection, targetSource) = resolution.match else {
+            return resolution.sawMarkerSupport ? .confirmedEmpty : .unsupported
+        }
+
+        let fingerprint = SelectionFingerprint(
+            appPID: app.pid,
+            bundleIdentifier: app.bundleIdentifier,
+            rawText: rawSelection,
+            markerRange: markerRange
+        )
+        if let existing = existingFingerprint, existing == fingerprint {
+            return .unchanged
+        }
 
         // Normalize start/end marker order (Chromium reverses start/end when dragging bottom-to-top)
         let (orderedStart, orderedEnd) = normalizeMarkerOrder(
@@ -568,7 +594,7 @@ public struct TextMarkerAdapter: DocumentAdapter {
             rawSelection: rawSelection,
             settings: settings
         )
-        guard !sentences.isEmpty else { return nil }
+        guard !sentences.isEmpty else { return .confirmedEmpty }
 
         let targetRole = AXHelpers.stringAttr(target, kAXRoleAttribute) ?? "?"
         AXHelpers.diagLog("[TextMarkerAdapter] captured via \(targetSource) role=\(targetRole) selLen=\(rawSelection.count) initialSentences=\(sentences.count)")
@@ -582,15 +608,17 @@ public struct TextMarkerAdapter: DocumentAdapter {
             originAncestors = []
         }
 
-        return TextMarkerSession(
+        let session = TextMarkerSession(
             appInfo: app,
             targetElement: target,
             initialSentences: sentences,
+            selectionFingerprint: fingerprint,
             endMarker: sessionEndMarker,
             originAncestors: originAncestors,
             segmenter: segmenter,
             contentFilter: contentFilter
         )
+        return .captured(session)
     }
 
     /// Snap a potentially partial user selection to full sentence boundaries (start of first touched
@@ -716,11 +744,15 @@ public struct TextMarkerAdapter: DocumentAdapter {
 
         // 1. Fast path: focused element or its ancestor AXWebArea
         let focused = AXHelpers.elementAttr(appEl, kAXFocusedUIElementAttribute)
-        if let focused = focused,
-           let (target, range, source) = findMarkerTarget(from: focused) {
-            sawMarkerSupport = true
-            if let text = extractSpeakableSelection(target: target, markerRange: range) {
-                return ((target, range, text, source), true)
+        if let focused = focused {
+            if let (target, range, source) = findMarkerTarget(from: focused) {
+                sawMarkerSupport = true
+                if let text = extractSpeakableSelection(target: target, markerRange: range) {
+                    return ((target, range, text, source), true)
+                }
+            } else if let webArea = AXHelpers.findAncestor(focused, matchingRole: "AXWebArea"),
+                      AXHelpers.copyAttr(webArea, "AXStartTextMarker") != nil {
+                sawMarkerSupport = true
             }
         }
 
@@ -736,6 +768,8 @@ public struct TextMarkerAdapter: DocumentAdapter {
                         if let text = extractSpeakableSelection(target: webArea, markerRange: range) {
                             return ((webArea, range, text, "window-AXWebArea"), true)
                         }
+                    } else if AXHelpers.copyAttr(webArea, "AXStartTextMarker") != nil {
+                        sawMarkerSupport = true
                     }
                 }
             }

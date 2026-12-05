@@ -50,6 +50,12 @@ public final class ReadingEngine {
     private var lastEmittedWordRange: NSRange?
     private var highlightTimer: Timer?
 
+    // Pause/resume lifecycle
+    public var pauseExpirationInterval: TimeInterval = 600
+    private var pausedWhileLoading: Bool = false
+    private var pendingResumeIndex: Int?
+    private var pauseExpirationTask: Task<Void, Never>?
+
     public init(
         settings: ReaderSettings = .load(),
         captureManager: CaptureManager = CaptureManager(),
@@ -125,11 +131,21 @@ public final class ReadingEngine {
 
     // MARK: - Primary Controls
 
-    /// Bound to `Option+Esc`: start reading current selection if idle, or stop immediately if active.
+    /// Bound to `Option+Esc`:
+    /// - `.idle` / `.error`: capture current selection and start reading.
+    /// - `.speaking` / `.loading`: if a new selection is detected, restart immediately with it;
+    ///   otherwise pause playback (hiding UI and suspending audio).
+    /// - `.paused`: if a new selection is detected, restart with it; otherwise resume where paused.
+    /// - `.capturing`: cancel capture.
     public func toggleReadingFromHotkey() {
-        if state.isActive {
+        switch state {
+        case .speaking, .loading:
+            pauseOrRestartFromHotkey()
+        case .capturing:
             stop(reason: nil)
-        } else {
+        case .paused:
+            resumeOrRestartFromHotkey()
+        case .idle, .error:
             startCapturingAndReading()
         }
     }
@@ -157,23 +173,152 @@ public final class ReadingEngine {
 
     public func togglePauseResume() {
         switch state {
+        case .speaking, .loading:
+            pause()
+        case .paused:
+            resume()
+        default:
+            break
+        }
+    }
+
+    public func pause() {
+        switch state {
         case .speaking:
             audioPlayer.pause()
             stopHighlightTimer()
+            pausedWhileLoading = false
+            pendingResumeIndex = nil
             state = .paused
+            schedulePauseExpiration(for: sessionGeneration)
             emitSnapshot()
-        case .paused:
-            audioPlayer.resume()
-            state = .speaking
-            startHighlightTimer()
+        case .loading:
+            activePlaybackTask?.cancel()
+            activePlaybackTask = nil
+            stopHighlightTimer()
+            audioPlayer.stop()
+            pausedWhileLoading = true
+            if pendingResumeIndex == nil {
+                pendingResumeIndex = currentIndex
+            }
+            state = .paused
+            schedulePauseExpiration(for: sessionGeneration)
             emitSnapshot()
         default:
             break
         }
     }
 
+    public func resume() {
+        guard state == .paused, activeSession != nil else { return }
+        cancelPauseExpiration()
+        let gen = sessionGeneration
+
+        if pausedWhileLoading {
+            let targetIdx = pendingResumeIndex ?? currentIndex
+            pausedWhileLoading = false
+            pendingResumeIndex = nil
+            resumeFromLoading(at: targetIdx, generation: gen)
+            return
+        }
+
+        if audioPlayer.resume() {
+            state = .speaking
+            startHighlightTimer()
+            emitSnapshot()
+            ensureLookaheadQueuedAsync(from: currentIndex, generation: gen)
+            pumpSynthesisQueue(generation: gen)
+        } else {
+            // Audio route changed or buffer was dropped while paused -> replay current sentence from cache
+            playSentence(at: currentIndex, generation: gen)
+        }
+    }
+
+    private func pauseOrRestartFromHotkey() {
+        guard state == .speaking || state == .loading else { return }
+        // Silence audio immediately so even a clipboard-fallback probe feels instantaneous.
+        if state == .speaking {
+            audioPlayer.pause()
+            stopHighlightTimer()
+        }
+
+        if let candidate = probeNewSelectionForCurrentSession() {
+            AXHelpers.diagLog("[ReadingEngine] New selection detected while active -> restarting session")
+            startSession(candidate)
+            return
+        }
+
+        AXHelpers.diagLog("[ReadingEngine] No new selection while active -> pausing session")
+        pause()
+    }
+
+    private func resumeOrRestartFromHotkey() {
+        guard state == .paused else { return }
+
+        if let candidate = probeNewSelectionForCurrentSession() {
+            AXHelpers.diagLog("[ReadingEngine] New selection detected while paused -> restarting session")
+            startSession(candidate)
+            return
+        }
+
+        AXHelpers.diagLog("[ReadingEngine] No new selection while paused -> resuming session")
+        resume()
+    }
+
+    private func probeNewSelectionForCurrentSession() -> DocumentSession? {
+        let existingFP = activeSession?.selectionFingerprint
+
+        guard let candidate = captureManager.probeFrontmostSelection(
+            settings: settings,
+            existingFingerprint: existingFP
+        ), !candidate.initialSentences.isEmpty else {
+            return nil
+        }
+
+        let isSameFallback = (existingFP == nil || candidate.selectionFingerprint == nil)
+            && (candidate.appInfo.pid == activeSession?.appInfo.pid)
+            && (candidate.initialSentences.map(\.displayText) == activeSession?.initialSentences.map(\.displayText))
+
+        return isSameFallback ? nil : candidate
+    }
+
+    private func startSession(_ session: DocumentSession) {
+        stop(reason: nil, emitIdle: false)
+        sessionGeneration += 1
+        let gen = sessionGeneration
+        state = .capturing
+        emitSnapshot()
+        beginSession(session, generation: gen)
+    }
+
+    private func resumeFromLoading(at targetIdx: Int, generation: Int) {
+        if targetIdx < queue.count {
+            playSentence(at: targetIdx, generation: generation)
+            return
+        }
+        guard !continuationExhausted else {
+            stop(reason: continuationStopReason?.userMessage ?? "End of content")
+            return
+        }
+        pendingResumeIndex = targetIdx
+        state = .loading
+        emitSnapshot()
+        activePlaybackTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            await self.waitForOneContinuationChunk(generation: generation)
+            guard self.sessionGeneration == generation, !Task.isCancelled else { return }
+            if targetIdx < self.queue.count {
+                self.playSentence(at: targetIdx, generation: generation)
+            } else {
+                self.stop(reason: self.continuationStopReason?.userMessage ?? "End of content")
+            }
+        }
+    }
+
     public func nextSentence() {
         guard state.isActive, activeSession != nil else { return }
+        cancelPauseExpiration()
+        pausedWhileLoading = false
         let gen = sessionGeneration
         let nextIdx = currentIndex + 1
         if nextIdx < queue.count {
@@ -187,6 +332,7 @@ public final class ReadingEngine {
         activePlaybackTask?.cancel()
         stopHighlightTimer()
         audioPlayer.stop()
+        pendingResumeIndex = nextIdx
         state = .loading
         emitSnapshot()
         activePlaybackTask = Task { @MainActor [weak self] in
@@ -203,12 +349,17 @@ public final class ReadingEngine {
 
     public func previousSentence() {
         guard state.isActive, activeSession != nil else { return }
+        cancelPauseExpiration()
+        pausedWhileLoading = false
         let prevIdx = max(0, currentIndex - 1)
         playSentence(at: prevIdx, generation: sessionGeneration)
     }
 
     public func stop(reason: String? = nil, emitIdle: Bool = true) {
         sessionGeneration += 1
+        cancelPauseExpiration()
+        pausedWhileLoading = false
+        pendingResumeIndex = nil
         activePlaybackTask?.cancel()
         activePlaybackTask = nil
 
@@ -267,6 +418,9 @@ public final class ReadingEngine {
     private func playSentence(at index: Int, generation: Int, resetAudioEngine: Bool = true) {
         guard generation == sessionGeneration, index < queue.count else { return }
 
+        cancelPauseExpiration()
+        pausedWhileLoading = false
+        pendingResumeIndex = index
         activePlaybackTask?.cancel()
         stopHighlightTimer()
         if resetAudioEngine {
@@ -280,7 +434,7 @@ public final class ReadingEngine {
 
         let sentence = queue[index]
         let isAlreadyCached = (audioCache[sentence.id] != nil)
-        if !isAlreadyCached {
+        if !isAlreadyCached || state == .paused {
             state = .loading
         }
 
@@ -311,6 +465,7 @@ public final class ReadingEngine {
                 self.activeAlignedWords = aligned
                 self.lastEmittedWord = aligned.first
                 self.lastEmittedWordRange = aligned.first?.sourceRange
+                self.pendingResumeIndex = nil
                 self.state = .speaking
                 self.emitSnapshot(activeWord: aligned.first)
                 self.startHighlightTimer()
@@ -358,6 +513,7 @@ public final class ReadingEngine {
         }
 
         // Background AX continuation is still fetching the next paragraph; await it without blocking MainActor.
+        pendingResumeIndex = nextIndex
         state = .loading
         emitSnapshot()
         activePlaybackTask = Task { @MainActor [weak self] in
@@ -448,9 +604,11 @@ public final class ReadingEngine {
                 switch result {
                 case .sentences(let more) where !more.isEmpty:
                     self.queue.append(contentsOf: more)
-                    self.pumpSynthesisQueue(generation: generation)
-                    if self.needsMoreLookaheadFromSession(from: self.currentIndex) {
-                        self.ensureLookaheadQueuedAsync(from: self.currentIndex, generation: generation)
+                    if self.state == .speaking || self.state == .loading {
+                        self.pumpSynthesisQueue(generation: generation)
+                        if self.needsMoreLookaheadFromSession(from: self.currentIndex) {
+                            self.ensureLookaheadQueuedAsync(from: self.currentIndex, generation: generation)
+                        }
                     }
                 case .sentences:
                     self.continuationExhausted = true
@@ -610,7 +768,9 @@ public final class ReadingEngine {
                     cont.resume(returning: pair)
                 }
             }
-            pumpSynthesisQueue(generation: generation)
+            if state == .speaking || state == .loading {
+                pumpSynthesisQueue(generation: generation)
+            }
 
         case .failure(is CancellationError):
             // Preempted or stopped; do not error the session.
@@ -664,6 +824,29 @@ public final class ReadingEngine {
                 self.emitSnapshot()
             }
         }
+    }
+
+    private func schedulePauseExpiration(for generation: Int) {
+        cancelPauseExpiration()
+        let timeout = pauseExpirationInterval
+        guard timeout > 0 else { return }
+        let nanos = UInt64(timeout * 1_000_000_000)
+        pauseExpirationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard let self = self,
+                  !Task.isCancelled,
+                  self.sessionGeneration == generation,
+                  self.state == .paused else {
+                return
+            }
+            AXHelpers.diagLog("[ReadingEngine] Paused session expired after \(Int(timeout))s -> returning to idle")
+            self.stop(reason: nil)
+        }
+    }
+
+    private func cancelPauseExpiration() {
+        pauseExpirationTask?.cancel()
+        pauseExpirationTask = nil
     }
 
     // MARK: - Snapshot Broadcasting

@@ -90,14 +90,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
         // 2. Playback controls
         if engine.state.isActive {
-            let stopItem = NSMenuItem(title: "Stop Reading (⌥Esc)", action: #selector(toggleHotkeyAction), keyEquivalent: "")
-            stopItem.target = self
-            menu.addItem(stopItem)
-
-            let pauseTitle = (engine.state == .paused) ? "Resume" : "Pause"
+            let pauseTitle = (engine.state == .paused) ? "Resume Reading (⌥Esc)" : "Pause Reading (⌥Esc)"
             let pauseItem = NSMenuItem(title: pauseTitle, action: #selector(togglePauseAction), keyEquivalent: "")
             pauseItem.target = self
             menu.addItem(pauseItem)
+
+            let stopItem = NSMenuItem(title: "Stop Reading", action: #selector(stopAction), keyEquivalent: "")
+            stopItem.target = self
+            menu.addItem(stopItem)
 
             let prevItem = NSMenuItem(title: "Previous Sentence", action: #selector(prevSentenceAction), keyEquivalent: "")
             prevItem.target = self
@@ -107,11 +107,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             nextItem.target = self
             menu.addItem(nextItem)
 
-            let hudVisible = highlightCoordinator?.isHUDVisible ?? false
-            let hudTitle = hudVisible ? "Hide Subtitle Bar" : "Show Subtitle Bar"
-            let hudItem = NSMenuItem(title: hudTitle, action: #selector(toggleSubtitleBarAction), keyEquivalent: "")
-            hudItem.target = self
-            menu.addItem(hudItem)
+            if engine.state != .paused {
+                let hudVisible = highlightCoordinator?.isHUDVisible ?? false
+                let hudTitle = hudVisible ? "Hide Subtitle Bar" : "Show Subtitle Bar"
+                let hudItem = NSMenuItem(title: hudTitle, action: #selector(toggleSubtitleBarAction), keyEquivalent: "")
+                hudItem.target = self
+                menu.addItem(hudItem)
+            }
         } else {
             let readItem = NSMenuItem(title: "Read Selection (⌥Esc)", action: #selector(toggleHotkeyAction), keyEquivalent: "")
             readItem.target = self
@@ -227,6 +229,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc private func toggleHotkeyAction() { engine?.toggleReadingFromHotkey() }
     @objc private func togglePauseAction() { engine?.togglePauseResume() }
+    @objc private func stopAction() { engine?.stop() }
     @objc private func prevSentenceAction() { engine?.previousSentence() }
     @objc private func nextSentenceAction() { engine?.nextSentence() }
     @objc private func toggleSubtitleBarAction() {

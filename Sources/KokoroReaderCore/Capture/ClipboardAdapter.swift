@@ -7,6 +7,7 @@ import CoreGraphics
 public struct ClipboardAdapter: DocumentAdapter {
     public let name = "ClipboardAdapter"
     public let priority = 10
+    public let isIntrusiveFallback = true
 
     private let segmenter: SentenceSegmenter
 
@@ -19,34 +20,33 @@ public struct ClipboardAdapter: DocumentAdapter {
     }
 
     public func captureSelection(app: CapturedAppInfo, settings: ReaderSettings) -> DocumentSession? {
-        let pasteboard = NSPasteboard.general
-        let savedItems = snapshotPasteboard(pasteboard)
-        let beforeCount = pasteboard.changeCount
+        if case .captured(let session) = probeSelection(app: app, settings: settings, existingFingerprint: nil) {
+            return session
+        }
+        return nil
+    }
 
-        postCommandC()
-
-        // Poll briefly for the target app to populate the pasteboard (typically 15–60ms)
-        var captured: String? = nil
-        let deadline = Date().addingTimeInterval(0.22)
-        while Date() < deadline {
-            if pasteboard.changeCount != beforeCount {
-                captured = pasteboard.string(forType: .string)
-                break
-            }
-            Thread.sleep(forTimeInterval: 0.015)
+    public func probeSelection(
+        app: CapturedAppInfo,
+        settings: ReaderSettings,
+        existingFingerprint: SelectionFingerprint?
+    ) -> SelectionProbeResult {
+        guard let text = captureTextViaClipboard(app: app),
+              !SentenceSegmenter.sanitizeForSpeech(text).isEmpty else {
+            return .unsupported
         }
 
-        // Restore original clipboard contents immediately so the user's clipboard is untouched
-        if pasteboard.changeCount != beforeCount {
-            restorePasteboard(pasteboard, items: savedItems)
-        }
-
-        guard let text = captured, !SentenceSegmenter.sanitizeForSpeech(text).isEmpty else {
-            return nil
+        let fingerprint = SelectionFingerprint(
+            appPID: app.pid,
+            bundleIdentifier: app.bundleIdentifier,
+            rawText: text
+        )
+        if let existing = existingFingerprint, existing == fingerprint {
+            return .unchanged
         }
 
         var slices = segmenter.segment(text)
-        guard !slices.isEmpty else { return nil }
+        guard !slices.isEmpty else { return .unsupported }
         let fastFirst = segmenter.refineSliceForFastStart(slices[0], in: text)
         if fastFirst.count > 1 {
             slices.replaceSubrange(0...0, with: fastFirst)
@@ -60,7 +60,43 @@ public struct ClipboardAdapter: DocumentAdapter {
                 isContinued: false
             )
         }
-        return StaticTextSession(appInfo: app, adapterName: name, initialSentences: units)
+        return .captured(StaticTextSession(
+            appInfo: app,
+            adapterName: name,
+            initialSentences: units,
+            selectionFingerprint: fingerprint
+        ))
+    }
+
+    private func captureTextViaClipboard(app: CapturedAppInfo) -> String? {
+        let pasteboard = NSPasteboard.general
+        let savedItems = snapshotPasteboard(pasteboard)
+        let beforeCount = pasteboard.changeCount
+
+        postCommandC()
+
+        // Poll briefly for the target app to populate the pasteboard (typically 15–60ms)
+        var captured: String? = nil
+        let deadline = Date().addingTimeInterval(0.22)
+        while Date() < deadline {
+            if pasteboard.changeCount != beforeCount {
+                // Ignore Finder file-list copies (pressing Cmd+C on a highlighted file puts .fileURL + filename)
+                if app.bundleIdentifier == "com.apple.finder" && pasteboard.types?.contains(.fileURL) == true {
+                    captured = nil
+                } else {
+                    captured = pasteboard.string(forType: .string)
+                }
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.015)
+        }
+
+        // Restore original clipboard contents immediately so the user's clipboard is untouched
+        if pasteboard.changeCount != beforeCount {
+            restorePasteboard(pasteboard, items: savedItems)
+        }
+
+        return captured
     }
 
     // MARK: - Helpers

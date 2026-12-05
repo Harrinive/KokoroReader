@@ -430,5 +430,284 @@ runSuite("ReadingEngine Serial Queue & Table Lookahead") {
     expect(provider.synthesizedTexts.count >= 5, "Short table cells should prefetch >2 units ahead (char-budget lookahead), got \(provider.synthesizedTexts.count): \(provider.synthesizedTexts)")
 }
 
+// MARK: - 5. SelectionFingerprint, AX-First Probe, and Hotkey Pause/Resume/Restart
+
+final class MockFingerprintedSession: DocumentSession {
+    let appInfo: CapturedAppInfo
+    let adapterName = "MockFPAdapter"
+    let initialSentences: [SentenceUnit]
+    let selectionFingerprint: SelectionFingerprint?
+
+    init(
+        appInfo: CapturedAppInfo = CapturedAppInfo(pid: 42, bundleIdentifier: "com.apple.Safari", localizedName: "Safari"),
+        sentences: [String],
+        rawSelection: String,
+        range: NSRange? = nil
+    ) {
+        self.appInfo = appInfo
+        self.initialSentences = sentences.map { SentenceUnit(displayText: $0, spokenText: $0) }
+        self.selectionFingerprint = SelectionFingerprint(
+            appPID: appInfo.pid,
+            bundleIdentifier: appInfo.bundleIdentifier,
+            rawText: rawSelection,
+            utf16Range: range
+        )
+    }
+
+    func fetchNextChunk(settings: ReaderSettings) -> NextChunkResult {
+        .stopped(.endOfDocument)
+    }
+}
+
+final class MockScriptedAdapter: DocumentAdapter {
+    let name: String
+    let priority: Int
+    let isIntrusiveFallback: Bool
+    var captureHandler: () -> DocumentSession?
+    var probeHandler: (SelectionFingerprint?) -> SelectionProbeResult
+    var probeCallCount = 0
+
+    init(
+        name: String,
+        priority: Int,
+        isIntrusiveFallback: Bool = false,
+        captureHandler: @escaping () -> DocumentSession? = { nil },
+        probeHandler: @escaping (SelectionFingerprint?) -> SelectionProbeResult = { _ in .unsupported }
+    ) {
+        self.name = name
+        self.priority = priority
+        self.isIntrusiveFallback = isIntrusiveFallback
+        self.captureHandler = captureHandler
+        self.probeHandler = probeHandler
+    }
+
+    func canHandle(app: CapturedAppInfo) -> Bool { true }
+    func captureSelection(app: CapturedAppInfo, settings: ReaderSettings) -> DocumentSession? {
+        captureHandler()
+    }
+    func probeSelection(
+        app: CapturedAppInfo,
+        settings: ReaderSettings,
+        existingFingerprint: SelectionFingerprint?
+    ) -> SelectionProbeResult {
+        probeCallCount += 1
+        return probeHandler(existingFingerprint)
+    }
+}
+
+runSuite("SelectionFingerprint & AX-First CaptureManager Probe") {
+    let fp1 = SelectionFingerprint(appPID: 10, bundleIdentifier: "com.apple.Safari", rawText: "Hello   world\n", utf16Range: NSRange(location: 5, length: 11))
+    let fp1Same = SelectionFingerprint(appPID: 10, bundleIdentifier: "com.apple.Safari", rawText: "Hello\u{FFFC} world", utf16Range: NSRange(location: 5, length: 11))
+    let fpDiffRange = SelectionFingerprint(appPID: 10, bundleIdentifier: "com.apple.Safari", rawText: "Hello world", utf16Range: NSRange(location: 120, length: 11))
+    let fpDiffApp = SelectionFingerprint(appPID: 11, bundleIdentifier: "com.apple.Safari", rawText: "Hello world", utf16Range: NSRange(location: 5, length: 11))
+    let fpDiffText = SelectionFingerprint(appPID: 10, bundleIdentifier: "com.apple.Safari", rawText: "Other text", utf16Range: NSRange(location: 5, length: 10))
+
+    expect(fp1 == fp1Same, "Whitespace/ORC-normalized identical selection should match")
+    expect(fp1 != fpDiffRange, "Same text at different range must not match")
+    expect(fp1 != fpDiffApp, "Different app PID must not match")
+    expect(fp1 != fpDiffText, "Different text must not match")
+
+    let app = CapturedAppInfo(pid: 10, bundleIdentifier: "com.apple.Safari", localizedName: "Safari")
+
+    // Case 1: AX adapter confirms empty -> intrusive fallback MUST NOT run
+    let axEmpty = MockScriptedAdapter(name: "AXMarker", priority: 50, probeHandler: { _ in .confirmedEmpty })
+    let fallback1 = MockScriptedAdapter(
+        name: "Clipboard",
+        priority: 10,
+        isIntrusiveFallback: true,
+        probeHandler: { _ in .captured(MockFingerprintedSession(sentences: ["Should not run"], rawSelection: "Should not run")) }
+    )
+    let mgr1 = CaptureManager(adapters: [axEmpty, fallback1])
+    let res1 = mgr1.probeSelection(from: app, settings: .default, existingFingerprint: fp1)
+    expect(res1 == nil, "AX confirmedEmpty should return nil")
+    expect(fallback1.probeCallCount == 0, "Intrusive fallback must be skipped when AX confirms empty, got \(fallback1.probeCallCount)")
+
+    // Case 2: High-priority AX confirms empty, lower-priority AX captures (e.g. Safari URL bar) -> captures without fallback
+    let urlBarSession = MockFingerprintedSession(sentences: ["URL bar text"], rawSelection: "URL bar text")
+    let axRangeHit = MockScriptedAdapter(name: "AXRange", priority: 30, probeHandler: { _ in .captured(urlBarSession) })
+    let fallback2 = MockScriptedAdapter(name: "Clipboard", priority: 10, isIntrusiveFallback: true)
+    let mgr2 = CaptureManager(adapters: [axEmpty, axRangeHit, fallback2])
+    let res2 = mgr2.probeSelection(from: app, settings: .default, existingFingerprint: fp1)
+    expect(res2?.initialSentences.first?.displayText == "URL bar text", "Secondary AX adapter should capture even if first AX adapter confirmed empty")
+    expect(fallback2.probeCallCount == 0, "Intrusive fallback must not run when secondary AX captured")
+
+    // Case 3: Both AX adapters unsupported (e.g. Zotero PDF) -> intrusive fallback runs
+    let axUnsupported = MockScriptedAdapter(name: "AXMarker", priority: 50, probeHandler: { _ in .unsupported })
+    let pdfSession = MockFingerprintedSession(sentences: ["PDF selection"], rawSelection: "PDF selection")
+    let fallback3 = MockScriptedAdapter(name: "Clipboard", priority: 10, isIntrusiveFallback: true, probeHandler: { _ in .captured(pdfSession) })
+    let mgr3 = CaptureManager(adapters: [axUnsupported, fallback3])
+    let res3 = mgr3.probeSelection(from: app, settings: .default, existingFingerprint: fp1)
+    expect(res3?.initialSentences.first?.displayText == "PDF selection", "Fallback should capture when AX is unsupported")
+    expect(fallback3.probeCallCount == 1, "Fallback should be invoked once when AX is unsupported")
+}
+
+runSuite("ReadingEngine Hotkey Pause / Resume / Restart / Loading-Pause / Expiration") {
+    let provider = MockSerialTTSProvider(delayMs: 30, audioDurationSeconds: 1.5)
+    let sessionA = MockFingerprintedSession(
+        sentences: ["Alpha sentence one.", "Alpha sentence two."],
+        rawSelection: "Alpha sentence one.",
+        range: NSRange(location: 0, length: 19)
+    )
+    let sessionB = MockFingerprintedSession(
+        sentences: ["Beta brand new passage."],
+        rawSelection: "Beta brand new passage.",
+        range: NSRange(location: 200, length: 23)
+    )
+    let sessionC = MockFingerprintedSession(
+        sentences: ["Gamma direct jump while speaking."],
+        rawSelection: "Gamma direct jump while speaking.",
+        range: NSRange(location: 400, length: 33)
+    )
+
+    var nextProbeBehavior: (SelectionFingerprint?) -> SelectionProbeResult = { _ in .confirmedEmpty }
+    let axAdapter = MockScriptedAdapter(
+        name: "MockAX",
+        priority: 50,
+        captureHandler: { sessionA },
+        probeHandler: { fp in nextProbeBehavior(fp) }
+    )
+    let fallbackAdapter = MockScriptedAdapter(
+        name: "MockClipboard",
+        priority: 10,
+        isIntrusiveFallback: true,
+        probeHandler: { _ in .captured(sessionB) }
+    )
+
+    let capture = CaptureManager(adapters: [axAdapter, fallbackAdapter])
+    let doneSem = DispatchSemaphore(value: 0)
+
+    var stateAfterFirstPause: SessionState = .idle
+    var stateAfterUnchangedResume: SessionState = .idle
+    var sentenceAfterUnchangedResume: String?
+    var stateAfterEmptyResume: SessionState = .idle
+    var sentenceAfterEmptyResume: String?
+    var fallbackCallsDuringEmptyResume = -1
+    var sentenceAfterNewSelectionRestart: String?
+    var sentenceAfterDirectSpeakingJump: String?
+    var sawPausedDuringDirectJump = false
+    var stateAfterLoadingPause: SessionState = .idle
+    var stateAfterLoadingResume: SessionState = .idle
+    var sentenceAfterLoadingDirectJump: String?
+    var stateAfterExpiration: SessionState = .speaking
+
+    Task { @MainActor in
+        let engine = ReadingEngine(
+            settings: .default,
+            captureManager: capture,
+            ttsProvider: provider
+        )
+        engine.pauseExpirationInterval = 60
+
+        var lastSnap: PlaybackSnapshot?
+        var trackPaused = false
+        engine.addObserver { snap in
+            lastSnap = snap
+            if trackPaused && snap.state == .paused {
+                sawPausedDuringDirectJump = true
+            }
+        }
+
+        // 1. Start reading session A -> wait until speaking -> pause via hotkey (unchanged selection)
+        nextProbeBehavior = { fp in
+            if fp == sessionA.selectionFingerprint { return .unchanged }
+            return .confirmedEmpty
+        }
+        engine.toggleReadingFromHotkey()
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        engine.toggleReadingFromHotkey()
+        stateAfterFirstPause = engine.state
+
+        // 2. Press hotkey while original selection is still highlighted (.unchanged) -> must RESUME session A
+        engine.toggleReadingFromHotkey()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        stateAfterUnchangedResume = engine.state
+        sentenceAfterUnchangedResume = lastSnap?.sentence?.displayText
+
+        // 3. Pause again, clear selection (.confirmedEmpty) -> hotkey must RESUME without invoking fallback
+        nextProbeBehavior = { _ in .confirmedEmpty }
+        engine.toggleReadingFromHotkey()
+        engine.toggleReadingFromHotkey()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        stateAfterEmptyResume = engine.state
+        sentenceAfterEmptyResume = lastSnap?.sentence?.displayText
+        fallbackCallsDuringEmptyResume = fallbackAdapter.probeCallCount
+
+        // 4. Pause again, select NEW passage B -> hotkey must RESTART with session B
+        engine.toggleReadingFromHotkey()
+        nextProbeBehavior = { _ in .captured(sessionB) }
+        engine.toggleReadingFromHotkey()
+        try? await Task.sleep(nanoseconds: 140_000_000)
+        sentenceAfterNewSelectionRestart = lastSnap?.sentence?.displayText
+
+        // 4b. While actively SPEAKING session B, select NEW passage C -> single hotkey press jumps straight to C (no .paused)
+        trackPaused = true
+        nextProbeBehavior = { _ in .captured(sessionC) }
+        engine.toggleReadingFromHotkey()
+        try? await Task.sleep(nanoseconds: 140_000_000)
+        trackPaused = false
+        sentenceAfterDirectSpeakingJump = lastSnap?.sentence?.displayText
+
+        // 5. Stop, test pausing mid-.loading (slow synthesis) then resuming
+        engine.stop()
+        let slowProvider = MockSerialTTSProvider(delayMs: 120, audioDurationSeconds: 1.0)
+        let slowEngine = ReadingEngine(
+            settings: .default,
+            captureManager: capture,
+            ttsProvider: slowProvider
+        )
+        slowEngine.pauseExpirationInterval = 0.15
+        var slowLastSnap: PlaybackSnapshot?
+        slowEngine.addObserver { snap in slowLastSnap = snap }
+
+        nextProbeBehavior = { _ in .confirmedEmpty }
+        slowEngine.toggleReadingFromHotkey() // enters .loading immediately
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        slowEngine.toggleReadingFromHotkey() // pause during .loading (no new selection)
+        stateAfterLoadingPause = slowEngine.state
+
+        slowEngine.toggleReadingFromHotkey() // resume -> finishes synthesis & enters .speaking
+        try? await Task.sleep(nanoseconds: 180_000_000)
+        stateAfterLoadingResume = slowEngine.state
+
+        // 5b. Restart into .loading, then press hotkey with NEW selection C -> jumps straight to C
+        slowEngine.stop()
+        slowEngine.toggleReadingFromHotkey() // enters .loading for session A
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        nextProbeBehavior = { _ in .captured(sessionC) }
+        slowEngine.toggleReadingFromHotkey() // direct jump during .loading
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        sentenceAfterLoadingDirectJump = slowLastSnap?.sentence?.displayText
+
+        // 6. Pause (no new selection) and verify auto-expiration back to .idle
+        nextProbeBehavior = { _ in .confirmedEmpty }
+        slowEngine.toggleReadingFromHotkey()
+        try? await Task.sleep(nanoseconds: 280_000_000)
+        stateAfterExpiration = slowEngine.state
+
+        engine.stop()
+        slowEngine.stop()
+        doneSem.signal()
+    }
+
+    let deadline = Date().addingTimeInterval(6.0)
+    while doneSem.wait(timeout: .now()) == .timedOut && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+
+    expect(stateAfterFirstPause == .paused, "Hotkey during .speaking with unchanged selection must pause, got \(stateAfterFirstPause)")
+    expect(stateAfterUnchangedResume == .speaking, "Hotkey with unchanged selection must resume to .speaking, got \(stateAfterUnchangedResume)")
+    expect(sentenceAfterUnchangedResume == "Alpha sentence one.", "Unchanged selection resume must keep session A, got \(sentenceAfterUnchangedResume ?? "nil")")
+    expect(stateAfterEmptyResume == .speaking, "Hotkey with empty AX selection must resume to .speaking, got \(stateAfterEmptyResume)")
+    expect(sentenceAfterEmptyResume == "Alpha sentence one.", "Empty selection resume must keep session A, got \(sentenceAfterEmptyResume ?? "nil")")
+    expect(fallbackCallsDuringEmptyResume == 0, "Clipboard fallback must not run when AX confirms empty, got \(fallbackCallsDuringEmptyResume)")
+    expect(sentenceAfterNewSelectionRestart == "Beta brand new passage.", "New selection while paused must restart with session B, got \(sentenceAfterNewSelectionRestart ?? "nil")")
+    expect(sentenceAfterDirectSpeakingJump == "Gamma direct jump while speaking.", "New selection while speaking must jump straight to session C, got \(sentenceAfterDirectSpeakingJump ?? "nil")")
+    expect(!sawPausedDuringDirectJump, "Direct jump while speaking must not emit intermediate .paused state")
+    expect(stateAfterLoadingPause == .paused, "Hotkey during .loading with no new selection must enter .paused, got \(stateAfterLoadingPause)")
+    expect(stateAfterLoadingResume == .speaking, "Resuming from loading-pause must enter .speaking, got \(stateAfterLoadingResume)")
+    expect(sentenceAfterLoadingDirectJump == "Gamma direct jump while speaking.", "New selection during .loading must jump straight to session C, got \(sentenceAfterLoadingDirectJump ?? "nil")")
+    expect(stateAfterExpiration == .idle, "Paused session must auto-expire back to .idle, got \(stateAfterExpiration)")
+}
+
 print("\nSummary: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)
