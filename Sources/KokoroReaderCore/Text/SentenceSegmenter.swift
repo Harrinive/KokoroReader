@@ -38,11 +38,13 @@ public struct SentenceSegmenter: Sendable {
     }
 
     /// Clean raw AX text before TTS synthesis (removes Object Replacement Characters,
+    /// folds Unicode Mathematical Alphanumeric Symbols to plain letters/Greek,
     /// joins PDF line-break hyphens like `supercon-\nducting`, and normalizes spacing).
     public static func sanitizeForSpeech(_ text: String) -> String {
         var s = text.replacingOccurrences(of: "\u{FFFC}", with: " ")
         s = s.replacingOccurrences(of: "\u{00A0}", with: " ")
         s = s.replacingOccurrences(of: "\u{200B}", with: "")
+        s = normalizeMathAlphanumerics(s)
         // Rejoin soft line-break hyphenation common in PDFs (e.g. "supercon-\nducting" -> "superconducting")
         if let regex = try? NSRegularExpression(pattern: "([A-Za-z])-\\s*[\\r\\n]+\\s*([a-z])") {
             let full = NSRange(location: 0, length: (s as NSString).length)
@@ -51,6 +53,33 @@ public struct SentenceSegmenter: Sendable {
         // Collapse internal newlines/tabs into single spaces for natural prosody
         let components = s.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
         return components.joined(separator: " ")
+    }
+
+    /// Fold Unicode Mathematical Alphanumeric Symbols (`U+1D400...U+1D7FF`, e.g. `𝑁`, `𝐿`, `𝛼`, `𝜋`)
+    /// and italic Planck `ℎ` (`U+210E`) to their base Latin/Greek/digit forms via NFKC so Kokoro speaks
+    /// them crisply without altering `displayText` UTF-16 ranges or ordinary superscripts/fractions.
+    private static func normalizeMathAlphanumerics(_ text: String) -> String {
+        var needsFold = false
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (v >= 0x1D400 && v <= 0x1D7FF) || v == 0x210E {
+                needsFold = true
+                break
+            }
+        }
+        guard needsFold else { return text }
+
+        var out = String()
+        out.reserveCapacity(text.utf8.count)
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (v >= 0x1D400 && v <= 0x1D7FF) || v == 0x210E {
+                out.append(String(scalar).precomposedStringWithCompatibilityMapping)
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
     }
 
     /// Segment a text block into ordered `SentenceSlice`s, keeping exact UTF-16 offsets into `text`.

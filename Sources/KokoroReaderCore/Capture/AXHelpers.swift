@@ -222,20 +222,28 @@ public enum AXHelpers {
         )
     }
 
-    /// Collect descriptors walking upward from `element` toward the document boundary (`AXWebArea` / `AXWindow`).
-    /// Stopping at `AXWebArea` prevents browser host chrome (such as Safari's outer `AXTabGroup`)
-    /// from leaking into webpage DOM content-filter decisions.
-    public static func ancestorDescriptors(for element: AXUIElement, maxDepth: Int = 12) -> [AXNodeDescriptor] {
-        var result: [AXNodeDescriptor] = []
+    /// Collect `(element, descriptor)` pairs walking upward from `element` toward the document boundary
+    /// (`AXWebArea` / `AXWindow`). Stopping at `AXWebArea` prevents browser host chrome (such as Safari's
+    /// outer `AXTabGroup`) from leaking into webpage DOM content-filter decisions.
+    public static func ancestorChain(
+        for element: AXUIElement,
+        maxDepth: Int = 12
+    ) -> [(element: AXUIElement, descriptor: AXNodeDescriptor)] {
+        var result: [(element: AXUIElement, descriptor: AXNodeDescriptor)] = []
         var current: AXUIElement? = element
         for _ in 0..<maxDepth {
             guard let el = current else { break }
             let desc = descriptor(for: el)
-            result.append(desc)
+            result.append((el, desc))
             if desc.role == "AXWebArea" || desc.role == "AXWindow" || desc.role == "AXApplication" { break }
             current = elementAttr(el, kAXParentAttribute)
         }
         return result
+    }
+
+    /// Collect descriptors walking upward from `element` toward the document boundary (`AXWebArea` / `AXWindow`).
+    public static func ancestorDescriptors(for element: AXUIElement, maxDepth: Int = 12) -> [AXNodeDescriptor] {
+        ancestorChain(for: element, maxDepth: maxDepth).map(\.descriptor)
     }
 
     // MARK: - Geometry Utilities (Quartz Top-Left Coordinates)

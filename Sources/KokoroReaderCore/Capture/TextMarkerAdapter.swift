@@ -12,6 +12,318 @@ final class WordMarkerSpan {
     }
 }
 
+/// One AX paragraph fragment captured during inline coalescing, retaining its marker range
+/// and its starting UTF-16 offset inside the combined block text.
+struct InlineBlockFragment: @unchecked Sendable {
+    let startMarker: AXTextMarker
+    let endMarker: AXTextMarker
+    let rawText: String
+    let utf16Offset: Int
+    let isMath: Bool
+}
+
+/// Pure-Swift helpers for deciding when consecutive AX paragraph steps belong to the same
+/// inline prose container (e.g. a `<p>` split by Chromium at inline `<code>`, `<strong>`,
+/// or KaTeX/MathML `<mi>`/`<mo>` elements) and joining them without dropping operators or spaces.
+public enum InlineBlockCoalescer {
+    public struct Piece: Equatable, Sendable {
+        public let text: String
+        public let isMath: Bool
+        public let hadGapWhitespace: Bool
+
+        public init(text: String, isMath: Bool = false, hadGapWhitespace: Bool = false) {
+            self.text = text
+            self.isMath = isMath
+            self.hadGapWhitespace = hadGapWhitespace
+        }
+    }
+
+    private static let inlineStyleSubroles: Set<String> = [
+        "AXCodeStyleGroup",
+        "AXStrongStyleGroup",
+        "AXEmphasisStyleGroup",
+        "AXSubscriptStyleGroup",
+        "AXSuperscriptStyleGroup",
+        "AXDeleteStyleGroup",
+        "AXInsertStyleGroup",
+        "AXMarkStyleGroup",
+        "AXCiteStyleGroup",
+        "AXQuoteStyleGroup",
+        "AXTimeGroup"
+    ]
+
+    private static let inlineMathClasses: Set<String> = [
+        "katex",
+        "katex-mathml",
+        "katex-html",
+        "math-inline",
+        "inline-math",
+        "mjx-container",
+        "mjx-assistive-mml",
+        "mjx-math",
+        "mjx-chtml",
+        "mjx-svg"
+    ]
+
+    private static let displayMathClasses: Set<String> = [
+        "katex-display",
+        "math-display",
+        "display-math",
+        "mathjax_display",
+        "mjx-display",
+        "block-math"
+    ]
+
+    private static let hardBoundaryRoles: Set<String> = [
+        "AXWebArea",
+        "AXWindow",
+        "AXApplication",
+        "AXScrollArea",
+        "AXSplitGroup",
+        "AXTable",
+        "AXRow",
+        "AXList",
+        "AXOutline",
+        "AXTabGroup",
+        "AXToolbar",
+        "AXMenu",
+        "AXMenuBar"
+    ]
+
+    private static let hardBoundarySubroles: Set<String> = [
+        "AXDocumentArticle",
+        "AXLandmarkMain",
+        "AXLandmarkNavigation",
+        "AXLandmarkComplementary",
+        "AXLandmarkBanner",
+        "AXLandmarkContentInfo",
+        "AXLandmarkRegion",
+        "AXApplicationGroup"
+    ]
+
+    private static let explicitBlockRoles: Set<String> = [
+        "AXHeading",
+        "AXCell",
+        "AXListMarker"
+    ]
+
+    private static let standaloneMathOperators: Set<String> = [
+        "=", "+", "−", "×", "÷", "±", "∓", "<", ">", "≤", "≥", "≠", "≈", "≡", "∼", "∝",
+        "→", "←", "↔", "↦", "∈", "∉", "⊂", "⊆", "∪", "∩", "⋅", "·", "∘", "⊗", "⊕",
+        "⊤", "⊥", "†", "∞", "∂", "∇", "∑", "∏", "∫"
+    ]
+
+    private static let attachingLeadingPunct = CharacterSet(charactersIn: ".,;:!?)]}’'")
+    private static let openingTrailingPunct = CharacterSet(charactersIn: "([{‘")
+    private static let spaceOrORC = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FFFC}\u{200B}"))
+
+    public static func isDisplayMathNode(_ node: AXNodeDescriptor) -> Bool {
+        let classes = node.domClasses.map { $0.lowercased() }
+        if classes.contains(where: { displayMathClasses.contains($0) }) {
+            return true
+        }
+        if classes.contains("display") && (classes.contains("katex") || classes.contains("mjx-container")) {
+            return true
+        }
+        return false
+    }
+
+    public static func isInlineMathNode(_ node: AXNodeDescriptor) -> Bool {
+        if isDisplayMathNode(node) { return false }
+        if node.subrole == "AXDocumentMath" || node.subrole.hasPrefix("AXMath") {
+            return true
+        }
+        if node.role == "AXGroup" {
+            return node.domClasses.contains { inlineMathClasses.contains($0.lowercased()) }
+        }
+        return false
+    }
+
+    public static func isInlineNode(_ node: AXNodeDescriptor) -> Bool {
+        if node.role == "AXStaticText" || node.role == "AXLink" {
+            return true
+        }
+        if inlineStyleSubroles.contains(node.subrole) {
+            return true
+        }
+        return isInlineMathNode(node)
+    }
+
+    public static func isHardContainerBoundary(_ node: AXNodeDescriptor) -> Bool {
+        if hardBoundaryRoles.contains(node.role) || hardBoundarySubroles.contains(node.subrole) {
+            return true
+        }
+        for cls in node.domClasses {
+            let lower = cls.lowercased()
+            if lower == "flex-col" || lower == "flex-column" || lower == "grid"
+                || lower.hasPrefix("gap-y-") || lower.hasPrefix("space-y-") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns the index in `descriptors` (leaf-to-root) of the nearest valid block container
+    /// (e.g. `<p>`, `<li>`, `AXHeading`, `AXCell`, or `.katex-display`), or `nil` if the node sits
+    /// directly inside a root/layout container where siblings must not be merged.
+    public static func enclosingBlockIndex(in descriptors: [AXNodeDescriptor]) -> Int? {
+        guard !descriptors.isEmpty else { return nil }
+
+        var idx = 0
+        while idx < descriptors.count && isInlineNode(descriptors[idx]) {
+            idx += 1
+        }
+        guard idx < descriptors.count else { return nil }
+
+        // MathML trees often insert bare generic AXGroup nodes (e.g. `<semantics>`) between `<mrow>`
+        // and the outer `<math>` / `.katex` wrapper. Skip past the outermost inline-math wrapper so
+        // inline math shares the enclosing `<p>` while stopping cleanly at display math (`.katex-display`).
+        var outermostMathIdx: Int? = nil
+        var scan = idx
+        while scan < descriptors.count {
+            let d = descriptors[scan]
+            if isDisplayMathNode(d) || explicitBlockRoles.contains(d.role) || d.subrole == "AXPreformatted" || isHardContainerBoundary(d) {
+                break
+            }
+            if isInlineMathNode(d) {
+                outermostMathIdx = scan
+            }
+            scan += 1
+        }
+        if let mathEnd = outermostMathIdx {
+            idx = mathEnd + 1
+            while idx < descriptors.count && isInlineNode(descriptors[idx]) {
+                idx += 1
+            }
+        }
+
+        guard idx < descriptors.count else { return nil }
+        return isHardContainerBoundary(descriptors[idx]) ? nil : idx
+    }
+
+    public static func isMathFragment(text: String, ancestors: [AXNodeDescriptor]) -> Bool {
+        if ancestors.contains(where: { isInlineMathNode($0) || isDisplayMathNode($0) }) {
+            return true
+        }
+        let trimmed = text.trimmingCharacters(in: spaceOrORC)
+        guard !trimmed.isEmpty else { return false }
+        if standaloneMathOperators.contains(trimmed) {
+            return true
+        }
+        return trimmed.unicodeScalars.contains { scalar in
+            let v = scalar.value
+            return (v >= 0x1D400 && v <= 0x1D7FF)
+                || v == 0x210E
+                || v == 0x210F
+                || (v >= 0x2200 && v <= 0x22FF)
+        }
+    }
+
+    public static func endsWithParagraphBreak(_ text: String) -> Bool {
+        for scalar in text.unicodeScalars.reversed() {
+            if scalar == "\n" || scalar == "\r" {
+                return true
+            }
+            if scalar == " " || scalar == "\t" || scalar == "\u{00A0}" || scalar == "\u{FFFC}" || scalar == "\u{200B}" {
+                continue
+            }
+            return false
+        }
+        return false
+    }
+
+    public static func startsWithParagraphBreak(_ text: String) -> Bool {
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" || scalar == "\r" {
+                return true
+            }
+            if scalar == " " || scalar == "\t" || scalar == "\u{00A0}" || scalar == "\u{FFFC}" || scalar == "\u{200B}" {
+                continue
+            }
+            return false
+        }
+        return false
+    }
+
+    public static func endsWithSentenceTerminal(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: spaceOrORC)
+        guard let last = trimmed.last else { return false }
+        return ".!?".contains(last)
+    }
+
+    public static func isCleanFastStartBoundary(
+        prevText: String,
+        prevIsMath: Bool,
+        nextText: String,
+        nextIsMath: Bool
+    ) -> Bool {
+        // Never slice mid-equation
+        if prevIsMath && nextIsMath {
+            return false
+        }
+        let prevTrimmed = prevText.trimmingCharacters(in: spaceOrORC)
+        if let last = prevTrimmed.last, ".,;:!?—)".contains(last) {
+            return true
+        }
+        if prevIsMath && !nextIsMath {
+            let nextTrimmed = nextText.trimmingCharacters(in: spaceOrORC)
+            if let first = nextTrimmed.first, "([,:;—".contains(first) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Join inline fragments into a single display string while preserving exact per-fragment UTF-16 offsets
+    /// and inserting single-space separators around math tokens so TTS reads `L = L a + D T L s D` clearly.
+    public static func join(_ pieces: [Piece]) -> (combined: String, offsets: [Int]) {
+        var combined = ""
+        var offsets: [Int] = []
+        offsets.reserveCapacity(pieces.count)
+        var utf16Len = 0
+        var prevIsMath = false
+
+        for piece in pieces {
+            let needsSpace: Bool
+            if utf16Len == 0 || piece.text.isEmpty {
+                needsSpace = false
+            } else if let lastScalar = combined.unicodeScalars.last,
+                      let firstScalar = piece.text.unicodeScalars.first {
+                if spaceOrORC.contains(lastScalar) || spaceOrORC.contains(firstScalar) {
+                    needsSpace = false
+                } else if attachingLeadingPunct.contains(firstScalar) {
+                    needsSpace = false
+                } else if firstScalar == "-" && !piece.isMath {
+                    // Attach prose suffixes like `𝑁` + `-cell` -> `𝑁-cell`
+                    needsSpace = false
+                } else if openingTrailingPunct.contains(lastScalar) {
+                    needsSpace = false
+                } else if lastScalar == "-" && !prevIsMath {
+                    needsSpace = false
+                } else if lastScalar == "." && CharacterSet.decimalDigits.contains(firstScalar) {
+                    // Keep decimals like `2` + `.` + `5` -> `2.5`
+                    needsSpace = false
+                } else {
+                    needsSpace = piece.hadGapWhitespace || prevIsMath || piece.isMath
+                }
+            } else {
+                needsSpace = false
+            }
+
+            if needsSpace {
+                combined.append(" ")
+                utf16Len += 1
+            }
+            offsets.append(utf16Len)
+            combined.append(piece.text)
+            utf16Len += (piece.text as NSString).length
+            prevIsMath = piece.isMath
+        }
+
+        return (combined, offsets)
+    }
+}
+
 /// Thread-safe lazy holder for a paragraph block's `WordMarkerSpan`s.
 /// Allows initial selection capture to return immediately (dispatching TTS HTTP #0 right away)
 /// while AX word-marker stepping runs concurrently on a background queue.
@@ -192,14 +504,15 @@ final class TextMarkerSession: DocumentSession {
         endMarker: AXTextMarker,
         originAncestors: [AXNodeDescriptor],
         segmenter: SentenceSegmenter,
-        contentFilter: ContentFilter
+        contentFilter: ContentFilter,
+        lastRawFragmentText: String? = nil
     ) {
         self.appInfo = appInfo
         self.targetElement = targetElement
         self.initialSentences = initialSentences
         self.selectionFingerprint = selectionFingerprint
         self.cursorMarker = endMarker
-        self.lastCommittedText = Self.normalizeForMatch(initialSentences.last?.displayText ?? "")
+        self.lastCommittedText = Self.normalizeForMatch(lastRawFragmentText ?? initialSentences.last?.displayText ?? "")
         self.previousCommittedText = initialSentences.count >= 2
             ? Self.normalizeForMatch(initialSentences[initialSentences.count - 2].displayText)
             : nil
@@ -223,7 +536,7 @@ final class TextMarkerSession: DocumentSession {
             // Advance to next paragraph end. If `cursorMarker` sits right on a paragraph boundary
             // (e.g. end of `AXParagraphTextMarkerRangeForTextMarker` in Safari WebKit), nudge forward
             // across the newline/block boundary first so we reliably enter the next paragraph.
-            let step = tryStepNextParagraph(from: cursorMarker)
+            let step = TextMarkerAdapter.tryStepNextParagraph(from: cursorMarker, on: targetElement)
 
             guard let resolvedNext = step.nextMarker, !CFEqual(resolvedNext, cursorMarker) else {
                 let atDocEnd = isAtDocumentEnd(cursorMarker)
@@ -247,47 +560,16 @@ final class TextMarkerSession: DocumentSession {
                 param: paraRange
             ) as? String) ?? ""
 
-            // Probe DOM node at the first real word inside the newly stepped paragraph
-            // (avoiding stray trailing newlines or icons sitting right on `cursorMarker`).
-            let probeMarker: AXTextMarker = {
-                var m = stepBase
-                for _ in 0..<4 {
-                    guard let nextWObj = AXHelpers.copyParamAttr(
-                        targetElement,
-                        "AXNextWordEndTextMarkerForTextMarker",
-                        param: m
-                    ), let nextWM = AXHelpers.asTextMarker(nextWObj), !CFEqual(nextWM, m) else {
-                        break
-                    }
-                    let wr = AXTextMarkerRangeCreate(kCFAllocatorDefault, m, nextWM)
-                    if let ws = AXHelpers.copyParamAttr(targetElement, "AXStringForTextMarkerRange", param: wr) as? String,
-                       ws.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) {
-                        if let stepObj = AXHelpers.copyParamAttr(targetElement, "AXNextTextMarkerForTextMarker", param: m),
-                           let stepM = AXHelpers.asTextMarker(stepObj) {
-                            return stepM
-                        }
-                        return nextWM
-                    }
-                    m = nextWM
-                }
-                if let stepObj = AXHelpers.copyParamAttr(
-                    targetElement,
-                    "AXNextTextMarkerForTextMarker",
-                    param: stepBase
-                ), let stepM = AXHelpers.asTextMarker(stepObj) {
-                    return stepM
-                }
-                return resolvedNext
-            }()
-
-            let ancestors: [AXNodeDescriptor]
+            let probeMarker = TextMarkerAdapter.probeMarker(in: targetElement, stepBase: stepBase, stepEnd: resolvedNext)
+            let chain: [(element: AXUIElement, descriptor: AXNodeDescriptor)]
             if let node = AXHelpers.asElement(
                 AXHelpers.copyParamAttr(targetElement, "AXUIElementForTextMarker", param: probeMarker)
             ) {
-                ancestors = AXHelpers.ancestorDescriptors(for: node, maxDepth: 12)
+                chain = AXHelpers.ancestorChain(for: node, maxDepth: 20)
             } else {
-                ancestors = []
+                chain = []
             }
+            let ancestors = chain.map(\.descriptor)
 
             let decision = contentFilter.evaluate(
                 text: rawText,
@@ -299,14 +581,15 @@ final class TextMarkerSession: DocumentSession {
 
             let shortPreview = rawText.replacingOccurrences(of: "\n", with: "\\n").prefix(60)
             let ancSummary = ancestors.prefix(4).map { "\($0.role)\($0.subrole.isEmpty ? "" : "(\($0.subrole))")\($0.domClasses.isEmpty ? "" : "." + $0.domClasses.prefix(2).joined(separator: "."))" }.joined(separator: " -> ")
-            AXHelpers.diagLog("[TextMarkerSession] step(nudges=\(nudges)) decision=\(decision) text=\"\(shortPreview)\" anc=[\(ancSummary)]")
 
             switch decision {
             case .stop(let reason):
+                AXHelpers.diagLog("[TextMarkerSession] step(nudges=\(nudges)) decision=\(decision) text=\"\(shortPreview)\" anc=[\(ancSummary)]")
                 isStopped = true
                 return .stopped(reason)
 
             case .skip:
+                AXHelpers.diagLog("[TextMarkerSession] step(nudges=\(nudges)) decision=\(decision) text=\"\(shortPreview)\" anc=[\(ancSummary)]")
                 cursorMarker = resolvedNext
                 recordCommittedParagraph(rawText)
                 consecutiveSkips += 1
@@ -318,17 +601,45 @@ final class TextMarkerSession: DocumentSession {
                 continue
 
             case .read:
-                let blockStart = stepBase
-                cursorMarker = resolvedNext
                 recordCommittedParagraph(rawText)
+                let firstIsMath = InlineBlockCoalescer.isMathFragment(text: rawText, ancestors: ancestors)
+                let blockEl = InlineBlockCoalescer.enclosingBlockIndex(in: ancestors).map { chain[$0].element }
+
+                let coalesced = TextMarkerAdapter.coalesceFollowingInlineFragments(
+                    target: targetElement,
+                    initialStart: stepBase,
+                    initialEnd: resolvedNext,
+                    initialText: rawText,
+                    initialIsMath: firstIsMath,
+                    originBlock: blockEl,
+                    originAncestors: originAncestors,
+                    appInfo: appInfo,
+                    settings: settings,
+                    contentFilter: contentFilter,
+                    maxFragments: 48,
+                    mathGraceFragments: 16,
+                    maxUTF16: 1200,
+                    softFastStartUTF16: nil,
+                    onConsumeRaw: { [weak self] consumed in
+                        self?.recordCommittedParagraph(consumed)
+                    }
+                )
+
+                cursorMarker = coalesced.endMarker
                 fetchedParagraphCount += 1
+
+                if coalesced.fragments.count > 1 {
+                    let mergedPreview = coalesced.combinedText.replacingOccurrences(of: "\n", with: "\\n").prefix(80)
+                    AXHelpers.diagLog("[TextMarkerSession] step(nudges=\(nudges), merged=\(coalesced.fragments.count)) decision=read text=\"\(mergedPreview)\" anc=[\(ancSummary)]")
+                } else {
+                    AXHelpers.diagLog("[TextMarkerSession] step(nudges=\(nudges)) decision=read text=\"\(shortPreview)\" anc=[\(ancSummary)]")
+                }
 
                 let sentences = TextMarkerAdapter.buildSentences(
                     target: targetElement,
                     appPID: appInfo.pid,
-                    blockStart: blockStart,
-                    blockEnd: resolvedNext,
-                    blockText: rawText,
+                    fragments: coalesced.fragments,
+                    blockText: coalesced.combinedText,
                     segmenter: segmenter,
                     isContinued: true
                 )
@@ -354,38 +665,7 @@ final class TextMarkerSession: DocumentSession {
         from startMarker: AXTextMarker,
         on element: AXUIElement? = nil
     ) -> (stepBase: AXTextMarker, nextMarker: AXTextMarker?, nudges: Int, nextParaErr: AXError, nextCharErr: AXError) {
-        let target = element ?? targetElement
-        var stepBase = startMarker
-        var (nextParaErr, rawNext) = AXHelpers.copyParamAttrWithError(
-            target,
-            "AXNextParagraphEndTextMarkerForTextMarker",
-            param: stepBase
-        )
-        var nextMarker = AXHelpers.asTextMarker(rawNext)
-        var nextCharErr: AXError = .success
-        var nudges = 0
-
-        while (nextMarker == nil || CFEqual(nextMarker!, startMarker)) && nudges < 8 {
-            let (ce, rawNudged) = AXHelpers.copyParamAttrWithError(
-                target,
-                "AXNextTextMarkerForTextMarker",
-                param: stepBase
-            )
-            nextCharErr = ce
-            guard let nudged = AXHelpers.asTextMarker(rawNudged), !CFEqual(nudged, stepBase) else {
-                break
-            }
-            stepBase = nudged
-            nudges += 1
-            let (pe, rawP) = AXHelpers.copyParamAttrWithError(
-                target,
-                "AXNextParagraphEndTextMarkerForTextMarker",
-                param: stepBase
-            )
-            nextParaErr = pe
-            nextMarker = AXHelpers.asTextMarker(rawP)
-        }
-        return (stepBase, nextMarker, nudges, nextParaErr, nextCharErr)
+        TextMarkerAdapter.tryStepNextParagraph(from: startMarker, on: element ?? targetElement)
     }
 
     private func isAtDocumentEnd(_ marker: AXTextMarker) -> Bool {
@@ -583,30 +863,32 @@ public struct TextMarkerAdapter: DocumentAdapter {
             selectionText: rawSelection
         )
 
+        let originChain: [(element: AXUIElement, descriptor: AXNodeDescriptor)]
+        if let startNode = AXHelpers.asElement(
+            AXHelpers.copyParamAttr(target, "AXUIElementForTextMarker", param: orderedStart)
+        ) {
+            originChain = AXHelpers.ancestorChain(for: startNode, maxDepth: 20)
+        } else {
+            originChain = []
+        }
+        let originAncestors = originChain.map(\.descriptor)
+
         // Expand partial sentence selection outward to full enclosing sentence(s) via enclosing paragraph(s).
         // If `autoContinue` is enabled, we also keep the remaining sentences of the enclosing paragraph
         // seamlessly queued and set the continuation cursor cleanly at the end of that paragraph.
-        let (sentences, sessionEndMarker) = buildExpandedInitialSentences(
+        let (sentences, sessionEndMarker, lastRawFragmentText) = buildExpandedInitialSentences(
             target: target,
-            appPID: app.pid,
+            app: app,
             orderedStart: orderedStart,
             orderedEnd: orderedEnd,
             rawSelection: rawSelection,
+            originChain: originChain,
             settings: settings
         )
         guard !sentences.isEmpty else { return .confirmedEmpty }
 
         let targetRole = AXHelpers.stringAttr(target, kAXRoleAttribute) ?? "?"
         AXHelpers.diagLog("[TextMarkerAdapter] captured via \(targetSource) role=\(targetRole) selLen=\(rawSelection.count) initialSentences=\(sentences.count)")
-
-        let originAncestors: [AXNodeDescriptor]
-        if let endNode = AXHelpers.asElement(
-            AXHelpers.copyParamAttr(target, "AXUIElementForTextMarker", param: orderedStart)
-        ) {
-            originAncestors = AXHelpers.ancestorDescriptors(for: endNode, maxDepth: 12)
-        } else {
-            originAncestors = []
-        }
 
         let session = TextMarkerSession(
             appInfo: app,
@@ -616,7 +898,8 @@ public struct TextMarkerAdapter: DocumentAdapter {
             endMarker: sessionEndMarker,
             originAncestors: originAncestors,
             segmenter: segmenter,
-            contentFilter: contentFilter
+            contentFilter: contentFilter,
+            lastRawFragmentText: lastRawFragmentText
         )
         return .captured(session)
     }
@@ -625,12 +908,14 @@ public struct TextMarkerAdapter: DocumentAdapter {
     /// sentence -> end of last touched sentence, or end of enclosing paragraph when auto-continuing).
     private func buildExpandedInitialSentences(
         target: AXUIElement,
-        appPID: pid_t,
+        app: CapturedAppInfo,
         orderedStart: AXTextMarker,
         orderedEnd: AXTextMarker,
         rawSelection: String,
+        originChain: [(element: AXUIElement, descriptor: AXNodeDescriptor)],
         settings: ReaderSettings
-    ) -> ([SentenceUnit], AXTextMarker) {
+    ) -> ([SentenceUnit], AXTextMarker, String?) {
+        let appPID = app.pid
         let startParaMarker: AXTextMarker? = {
             if let r = AXHelpers.asTextMarkerRange(
                 AXHelpers.copyParamAttr(target, "AXParagraphTextMarkerRangeForTextMarker", param: orderedStart)
@@ -651,13 +936,72 @@ public struct TextMarkerAdapter: DocumentAdapter {
 
         if let pStart = startParaMarker, let pEnd = endParaMarker {
             let expandedRange = AXTextMarkerRangeCreate(kCFAllocatorDefault, pStart, pEnd)
-            if let expandedText = AXHelpers.copyParamAttr(
+            if let rawExpandedText = AXHelpers.copyParamAttr(
                 target,
                 "AXStringForTextMarkerRange",
                 param: expandedRange
             ) as? String,
-               !expandedText.isEmpty,
-               expandedText.utf16.count <= 12_000 {
+               !rawExpandedText.isEmpty,
+               rawExpandedText.utf16.count <= 12_000 {
+                // If Chromium stopped the paragraph early (e.g. before inline `<code>`, `<strong>`, or `<math>`),
+                // coalesce subsequent inline fragments sharing the exact same enclosing block container.
+                // Ordinary paragraphs ending in `.`/`!`/`?` or `\n` skip this with zero extra AX IPC.
+                let originAncestors = originChain.map(\.descriptor)
+                let initialIsMath = InlineBlockCoalescer.isMathFragment(text: rawExpandedText, ancestors: originAncestors)
+                var fragments: [InlineBlockFragment] = [
+                    InlineBlockFragment(
+                        startMarker: pStart,
+                        endMarker: pEnd,
+                        rawText: rawExpandedText,
+                        utf16Offset: 0,
+                        isMath: initialIsMath
+                    )
+                ]
+                var expandedText = rawExpandedText
+                var finalEndMarker = pEnd
+                var lastRawFragment = rawExpandedText
+
+                if !InlineBlockCoalescer.endsWithParagraphBreak(rawExpandedText),
+                   !InlineBlockCoalescer.endsWithSentenceTerminal(rawExpandedText) {
+                    let endChain: [(element: AXUIElement, descriptor: AXNodeDescriptor)]
+                    let endProbe = Self.probeMarker(in: target, stepBase: pStart, stepEnd: pEnd)
+                    if let endNode = AXHelpers.asElement(
+                        AXHelpers.copyParamAttr(target, "AXUIElementForTextMarker", param: endProbe)
+                    ) {
+                        endChain = AXHelpers.ancestorChain(for: endNode, maxDepth: 20)
+                    } else {
+                        endChain = originChain
+                    }
+                    let endAncestors = endChain.map(\.descriptor)
+                    let blockEl = InlineBlockCoalescer.enclosingBlockIndex(in: endAncestors).map { endChain[$0].element }
+
+                    if let blockEl = blockEl {
+                        let coalesced = Self.coalesceFollowingInlineFragments(
+                            target: target,
+                            initialStart: pStart,
+                            initialEnd: pEnd,
+                            initialText: rawExpandedText,
+                            initialIsMath: initialIsMath || InlineBlockCoalescer.isMathFragment(text: rawExpandedText, ancestors: endAncestors),
+                            originBlock: blockEl,
+                            originAncestors: originAncestors,
+                            appInfo: app,
+                            settings: settings,
+                            contentFilter: contentFilter,
+                            maxFragments: settings.autoContinue ? 18 : 48,
+                            mathGraceFragments: 16,
+                            maxUTF16: settings.autoContinue ? 420 : 1200,
+                            softFastStartUTF16: settings.autoContinue ? 140 : nil,
+                            onConsumeRaw: nil
+                        )
+                        if coalesced.fragments.count > 1 {
+                            fragments = coalesced.fragments
+                            expandedText = coalesced.combinedText
+                            finalEndMarker = coalesced.endMarker
+                            lastRawFragment = coalesced.lastRawText
+                        }
+                    }
+                }
+
                 let prefixRange = AXTextMarkerRangeCreate(kCFAllocatorDefault, pStart, orderedStart)
                 let prefixText = (AXHelpers.copyParamAttr(
                     target,
@@ -701,14 +1045,13 @@ public struct TextMarkerAdapter: DocumentAdapter {
                     let selectedUnits = Self.buildSentences(
                         target: target,
                         appPID: appPID,
-                        blockStart: pStart,
-                        blockEnd: pEnd,
+                        fragments: fragments,
                         blockText: expandedText,
                         entries: selectedEntries,
                         asyncWordSpans: true
                     )
                     if !selectedUnits.isEmpty {
-                        return (selectedUnits, pEnd)
+                        return (selectedUnits, finalEndMarker, lastRawFragment)
                     }
                 }
             }
@@ -731,7 +1074,7 @@ public struct TextMarkerAdapter: DocumentAdapter {
             entries: fallbackSlices.map { ($0, false) },
             asyncWordSpans: true
         )
-        return (fallback, orderedEnd)
+        return (fallback, orderedEnd, nil)
     }
 
     // MARK: - Marker Target & Order Normalization
@@ -850,6 +1193,286 @@ public struct TextMarkerAdapter: DocumentAdapter {
         return String(String.UnicodeScalarView(filtered.prefix(maxChars)))
     }
 
+    // MARK: - Paragraph Stepping, Probing & Inline Coalescing
+
+    static func tryStepNextParagraph(
+        from startMarker: AXTextMarker,
+        on target: AXUIElement
+    ) -> (stepBase: AXTextMarker, nextMarker: AXTextMarker?, nudges: Int, nextParaErr: AXError, nextCharErr: AXError) {
+        var stepBase = startMarker
+        var (nextParaErr, rawNext) = AXHelpers.copyParamAttrWithError(
+            target,
+            "AXNextParagraphEndTextMarkerForTextMarker",
+            param: stepBase
+        )
+        var nextMarker = AXHelpers.asTextMarker(rawNext)
+        var nextCharErr: AXError = .success
+        var nudges = 0
+
+        while (nextMarker == nil || CFEqual(nextMarker!, startMarker)) && nudges < 8 {
+            let (ce, rawNudged) = AXHelpers.copyParamAttrWithError(
+                target,
+                "AXNextTextMarkerForTextMarker",
+                param: stepBase
+            )
+            nextCharErr = ce
+            guard let nudged = AXHelpers.asTextMarker(rawNudged), !CFEqual(nudged, stepBase) else {
+                break
+            }
+            stepBase = nudged
+            nudges += 1
+            let (pe, rawP) = AXHelpers.copyParamAttrWithError(
+                target,
+                "AXNextParagraphEndTextMarkerForTextMarker",
+                param: stepBase
+            )
+            nextParaErr = pe
+            nextMarker = AXHelpers.asTextMarker(rawP)
+        }
+        return (stepBase, nextMarker, nudges, nextParaErr, nextCharErr)
+    }
+
+    /// Probe the DOM node at the first real word strictly inside `stepBase..<stepEnd`,
+    /// avoiding stray leading whitespace/newlines without stepping past `stepEnd` on 1-char math tokens.
+    static func probeMarker(
+        in target: AXUIElement,
+        stepBase: AXTextMarker,
+        stepEnd: AXTextMarker
+    ) -> AXTextMarker {
+        var m = stepBase
+        for _ in 0..<4 {
+            if CFEqual(m, stepEnd) { break }
+            guard let nextWObj = AXHelpers.copyParamAttr(
+                target,
+                "AXNextWordEndTextMarkerForTextMarker",
+                param: m
+            ), let nextWM = AXHelpers.asTextMarker(nextWObj), !CFEqual(nextWM, m) else {
+                break
+            }
+            let wr = AXTextMarkerRangeCreate(kCFAllocatorDefault, m, nextWM)
+            if let ws = AXHelpers.copyParamAttr(target, "AXStringForTextMarkerRange", param: wr) as? String,
+               ws.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) {
+                if let stepObj = AXHelpers.copyParamAttr(target, "AXNextTextMarkerForTextMarker", param: m),
+                   let stepM = AXHelpers.asTextMarker(stepObj),
+                   !CFEqual(stepM, nextWM),
+                   !CFEqual(stepM, stepEnd) {
+                    return stepM
+                }
+                if let first = ws.unicodeScalars.first, CharacterSet.alphanumerics.contains(first) {
+                    return m
+                }
+                return nextWM
+            }
+            if CFEqual(nextWM, stepEnd) { break }
+            m = nextWM
+        }
+        if let stepObj = AXHelpers.copyParamAttr(
+            target,
+            "AXNextTextMarkerForTextMarker",
+            param: stepBase
+        ), let stepM = AXHelpers.asTextMarker(stepObj), !CFEqual(stepM, stepEnd) {
+            return stepM
+        }
+        return stepBase
+    }
+
+    /// Merge consecutive AX paragraph steps that share the same enclosing block element (`originBlock`,
+    /// e.g. a `<p>` split at inline `<code>`, `<strong>`, or KaTeX/MathML `<mi>`/`<mo>` nodes).
+    /// Leaves `endMarker` immediately before any differing block or `.stop` node so the caller
+    /// handles the next block cleanly without dropping or duplicating text.
+    static func coalesceFollowingInlineFragments(
+        target: AXUIElement,
+        initialStart: AXTextMarker,
+        initialEnd: AXTextMarker,
+        initialText: String,
+        initialIsMath: Bool,
+        originBlock: AXUIElement?,
+        originAncestors: [AXNodeDescriptor],
+        appInfo: CapturedAppInfo,
+        settings: ReaderSettings,
+        contentFilter: ContentFilter,
+        maxFragments: Int,
+        mathGraceFragments: Int,
+        maxUTF16: Int,
+        softFastStartUTF16: Int?,
+        onConsumeRaw: ((String) -> Void)?
+    ) -> (fragments: [InlineBlockFragment], combinedText: String, endMarker: AXTextMarker, lastRawText: String) {
+        let singleResult = (
+            [InlineBlockFragment(
+                startMarker: initialStart,
+                endMarker: initialEnd,
+                rawText: initialText,
+                utf16Offset: 0,
+                isMath: initialIsMath
+            )],
+            initialText,
+            initialEnd,
+            initialText
+        )
+
+        guard let originBlock = originBlock,
+              !InlineBlockCoalescer.endsWithParagraphBreak(initialText) else {
+            return singleResult
+        }
+
+        let skipChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FFFC}\u{200B}"))
+        var rawEntries: [(start: AXTextMarker, end: AXTextMarker, piece: InlineBlockCoalescer.Piece)] = [
+            (initialStart, initialEnd, InlineBlockCoalescer.Piece(text: initialText, isMath: initialIsMath, hadGapWhitespace: false))
+        ]
+        var curEnd = initialEnd
+        var lastAppendedText = initialText
+        var lastConsumedRawText = initialText
+        var lastIsMath = initialIsMath
+        var pendingGapWhitespace = false
+        var approxUTF16 = (initialText as NSString).length
+        let maxIterations = maxFragments + mathGraceFragments + 16
+
+        for _ in 0..<maxIterations {
+            let step = tryStepNextParagraph(from: curEnd, on: target)
+            guard let candEnd = step.nextMarker, !CFEqual(candEnd, curEnd) else { break }
+
+            var stepHadGapWhitespace = false
+            if !CFEqual(curEnd, step.stepBase) {
+                let gapRange = AXTextMarkerRangeCreate(kCFAllocatorDefault, curEnd, step.stepBase)
+                if let gapStr = AXHelpers.copyParamAttr(target, "AXStringForTextMarkerRange", param: gapRange) as? String {
+                    if gapStr.contains("\n") || gapStr.contains("\r") { break }
+                    if gapStr.unicodeScalars.contains(where: { CharacterSet.whitespaces.contains($0) }) {
+                        stepHadGapWhitespace = true
+                    }
+                }
+            }
+
+            let candRange = AXTextMarkerRangeCreate(kCFAllocatorDefault, step.stepBase, candEnd)
+            let candText = (AXHelpers.copyParamAttr(target, "AXStringForTextMarkerRange", param: candRange) as? String) ?? ""
+            if InlineBlockCoalescer.startsWithParagraphBreak(candText) { break }
+
+            let probe = probeMarker(in: target, stepBase: step.stepBase, stepEnd: candEnd)
+            let chain: [(element: AXUIElement, descriptor: AXNodeDescriptor)]
+            if let node = AXHelpers.asElement(
+                AXHelpers.copyParamAttr(target, "AXUIElementForTextMarker", param: probe)
+            ) {
+                chain = AXHelpers.ancestorChain(for: node, maxDepth: 20)
+            } else {
+                chain = []
+            }
+            let descriptors = chain.map(\.descriptor)
+
+            let decision = contentFilter.evaluate(
+                text: candText,
+                ancestors: descriptors,
+                originAncestors: originAncestors,
+                appInfo: appInfo,
+                settings: settings
+            )
+            if case .stop = decision {
+                break
+            }
+
+            guard let candBlockIdx = InlineBlockCoalescer.enclosingBlockIndex(in: descriptors),
+                  CFEqual(chain[candBlockIdx].element, originBlock) else {
+                break
+            }
+
+            switch decision {
+            case .stop:
+                break
+
+            case .skip(let reason) where reason == EmptyOrNoiseSkipRule.skipReason:
+                let trimmed = candText.trimmingCharacters(in: skipChars)
+                if trimmed.isEmpty {
+                    curEnd = candEnd
+                    if candText.unicodeScalars.contains(where: { CharacterSet.whitespaces.contains($0) }) {
+                        pendingGapWhitespace = true
+                    }
+                    if InlineBlockCoalescer.endsWithParagraphBreak(candText) {
+                        return finalizeCoalesced(rawEntries, endMarker: curEnd, lastRawText: lastConsumedRawText)
+                    }
+                    continue
+                }
+                // Non-empty math operator or inline punctuation (e.g. `=`, `+`, `−`, `,`, `)`)
+                // inside the same enclosing block: keep it so equations stay intact.
+
+            case .skip:
+                // Inline UI chrome (e.g. AXButton / .sr-only) inside the same block: skip text and advance.
+                curEnd = candEnd
+                lastConsumedRawText = candText
+                onConsumeRaw?(candText)
+                if InlineBlockCoalescer.endsWithParagraphBreak(candText) {
+                    return finalizeCoalesced(rawEntries, endMarker: curEnd, lastRawText: lastConsumedRawText)
+                }
+                continue
+
+            case .read:
+                break
+            }
+
+            let candIsMath = InlineBlockCoalescer.isMathFragment(text: candText, ancestors: descriptors)
+
+            if let softLimit = softFastStartUTF16,
+               approxUTF16 >= softLimit,
+               InlineBlockCoalescer.isCleanFastStartBoundary(
+                   prevText: lastAppendedText,
+                   prevIsMath: lastIsMath,
+                   nextText: candText,
+                   nextIsMath: candIsMath
+               ) {
+                break
+            }
+
+            if rawEntries.count >= maxFragments || approxUTF16 >= maxUTF16 {
+                let finishingMathRun = lastIsMath && candIsMath
+                    && rawEntries.count < (maxFragments + mathGraceFragments)
+                    && approxUTF16 < (maxUTF16 + 200)
+                if !finishingMathRun {
+                    break
+                }
+            }
+
+            let hadGap = pendingGapWhitespace || stepHadGapWhitespace
+            rawEntries.append((
+                step.stepBase,
+                candEnd,
+                InlineBlockCoalescer.Piece(text: candText, isMath: candIsMath, hadGapWhitespace: hadGap)
+            ))
+            curEnd = candEnd
+            pendingGapWhitespace = false
+            lastAppendedText = candText
+            lastConsumedRawText = candText
+            lastIsMath = candIsMath
+            approxUTF16 += (candText as NSString).length + (hadGap || candIsMath ? 1 : 0)
+            onConsumeRaw?(candText)
+
+            if InlineBlockCoalescer.endsWithParagraphBreak(candText) {
+                break
+            }
+        }
+
+        if rawEntries.count == 1 {
+            return (singleResult.0, singleResult.1, curEnd, lastConsumedRawText)
+        }
+        return finalizeCoalesced(rawEntries, endMarker: curEnd, lastRawText: lastConsumedRawText)
+    }
+
+    private static func finalizeCoalesced(
+        _ rawEntries: [(start: AXTextMarker, end: AXTextMarker, piece: InlineBlockCoalescer.Piece)],
+        endMarker: AXTextMarker,
+        lastRawText: String
+    ) -> (fragments: [InlineBlockFragment], combinedText: String, endMarker: AXTextMarker, lastRawText: String) {
+        let joined = InlineBlockCoalescer.join(rawEntries.map(\.piece))
+        var fragments: [InlineBlockFragment] = []
+        fragments.reserveCapacity(rawEntries.count)
+        for (idx, entry) in rawEntries.enumerated() {
+            fragments.append(InlineBlockFragment(
+                startMarker: entry.start,
+                endMarker: entry.end,
+                rawText: entry.piece.text,
+                utf16Offset: joined.offsets[idx],
+                isMath: entry.piece.isMath
+            ))
+        }
+        return (fragments, joined.combined, endMarker, lastRawText)
+    }
+
     // MARK: - Block -> Anchored Sentences
 
     static func buildSentences(
@@ -862,13 +1485,39 @@ public struct TextMarkerAdapter: DocumentAdapter {
         isContinued: Bool,
         asyncWordSpans: Bool = false
     ) -> [SentenceUnit] {
+        let fragment = InlineBlockFragment(
+            startMarker: blockStart,
+            endMarker: blockEnd,
+            rawText: blockText,
+            utf16Offset: 0,
+            isMath: false
+        )
+        return buildSentences(
+            target: target,
+            appPID: appPID,
+            fragments: [fragment],
+            blockText: blockText,
+            segmenter: segmenter,
+            isContinued: isContinued,
+            asyncWordSpans: asyncWordSpans
+        )
+    }
+
+    static func buildSentences(
+        target: AXUIElement,
+        appPID: pid_t,
+        fragments: [InlineBlockFragment],
+        blockText: String,
+        segmenter: SentenceSegmenter,
+        isContinued: Bool,
+        asyncWordSpans: Bool = false
+    ) -> [SentenceUnit] {
         let slices = segmenter.segment(blockText)
         guard !slices.isEmpty else { return [] }
         return buildSentences(
             target: target,
             appPID: appPID,
-            blockStart: blockStart,
-            blockEnd: blockEnd,
+            fragments: fragments,
             blockText: blockText,
             entries: slices.map { ($0, isContinued) },
             asyncWordSpans: asyncWordSpans
@@ -880,6 +1529,31 @@ public struct TextMarkerAdapter: DocumentAdapter {
         appPID: pid_t,
         blockStart: AXTextMarker,
         blockEnd: AXTextMarker,
+        blockText: String,
+        entries: [(SentenceSlice, Bool)],
+        asyncWordSpans: Bool = false
+    ) -> [SentenceUnit] {
+        let fragment = InlineBlockFragment(
+            startMarker: blockStart,
+            endMarker: blockEnd,
+            rawText: blockText,
+            utf16Offset: 0,
+            isMath: false
+        )
+        return buildSentences(
+            target: target,
+            appPID: appPID,
+            fragments: [fragment],
+            blockText: blockText,
+            entries: entries,
+            asyncWordSpans: asyncWordSpans
+        )
+    }
+
+    static func buildSentences(
+        target: AXUIElement,
+        appPID: pid_t,
+        fragments: [InlineBlockFragment],
         blockText: String,
         entries: [(SentenceSlice, Bool)],
         asyncWordSpans: Bool = false
@@ -896,23 +1570,17 @@ public struct TextMarkerAdapter: DocumentAdapter {
         let blockSpans: BlockWordSpans
         if asyncWordSpans {
             nonisolated(unsafe) let targetRef = target
-            nonisolated(unsafe) let startRef = blockStart
-            nonisolated(unsafe) let endRef = blockEnd
             blockSpans = BlockWordSpans {
                 buildWordMarkerSpans(
                     target: targetRef,
-                    blockStart: startRef,
-                    blockEnd: endRef,
-                    blockText: blockText,
+                    fragments: fragments,
                     stopAtUTF16: maxNeededUTF16
                 )
             }
         } else {
             let built = buildWordMarkerSpans(
                 target: target,
-                blockStart: blockStart,
-                blockEnd: blockEnd,
-                blockText: blockText,
+                fragments: fragments,
                 stopAtUTF16: maxNeededUTF16
             )
             blockSpans = BlockWordSpans(immediate: built)
@@ -937,6 +1605,109 @@ public struct TextMarkerAdapter: DocumentAdapter {
         }
 
         return units
+    }
+
+    private static func buildWordMarkerSpans(
+        target: AXUIElement,
+        fragments: [InlineBlockFragment],
+        stopAtUTF16: Int
+    ) -> [WordMarkerSpan] {
+        if fragments.count == 1, let only = fragments.first, only.utf16Offset == 0, !only.isMath {
+            return buildWordMarkerSpans(
+                target: target,
+                blockStart: only.startMarker,
+                blockEnd: only.endMarker,
+                blockText: only.rawText,
+                stopAtUTF16: stopAtUTF16
+            )
+        }
+
+        let skipChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FFFC}"))
+        var allSpans: [WordMarkerSpan] = []
+
+        for frag in fragments {
+            if frag.utf16Offset >= stopAtUTF16 { break }
+            let fragNS = frag.rawText as NSString
+            let trimmed = frag.rawText.trimmingCharacters(in: skipChars)
+            guard !trimmed.isEmpty else { continue }
+
+            let hasInternalSpace = trimmed.unicodeScalars.contains { skipChars.contains($0) }
+            if frag.isMath && !hasInternalSpace {
+                let tightLocal = fragNS.range(of: trimmed)
+                let localRange = tightLocal.location != NSNotFound
+                    ? tightLocal
+                    : NSRange(location: 0, length: fragNS.length)
+                let shifted = NSRange(location: frag.utf16Offset + localRange.location, length: localRange.length)
+                let markerRange = tightenedMarkerRange(
+                    target: target,
+                    start: frag.startMarker,
+                    end: frag.endMarker,
+                    piece: frag.rawText,
+                    skipChars: skipChars
+                )
+                allSpans.append(WordMarkerSpan(utf16Range: shifted, markerRange: markerRange))
+                continue
+            }
+
+            let localLimit = max(0, stopAtUTF16 - frag.utf16Offset)
+            let localSpans = buildWordMarkerSpans(
+                target: target,
+                blockStart: frag.startMarker,
+                blockEnd: frag.endMarker,
+                blockText: frag.rawText,
+                stopAtUTF16: localLimit
+            )
+            if localSpans.isEmpty {
+                let tightLocal = fragNS.range(of: trimmed)
+                let localRange = tightLocal.location != NSNotFound
+                    ? tightLocal
+                    : NSRange(location: 0, length: fragNS.length)
+                let shifted = NSRange(location: frag.utf16Offset + localRange.location, length: localRange.length)
+                let markerRange = tightenedMarkerRange(
+                    target: target,
+                    start: frag.startMarker,
+                    end: frag.endMarker,
+                    piece: frag.rawText,
+                    skipChars: skipChars
+                )
+                allSpans.append(WordMarkerSpan(utf16Range: shifted, markerRange: markerRange))
+            } else {
+                for span in localSpans {
+                    let shifted = NSRange(
+                        location: frag.utf16Offset + span.utf16Range.location,
+                        length: span.utf16Range.length
+                    )
+                    allSpans.append(WordMarkerSpan(utf16Range: shifted, markerRange: span.markerRange))
+                }
+            }
+        }
+
+        return allSpans
+    }
+
+    private static func tightenedMarkerRange(
+        target: AXUIElement,
+        start: AXTextMarker,
+        end: AXTextMarker,
+        piece: String,
+        skipChars: CharacterSet
+    ) -> AXTextMarkerRange {
+        var tightStart = start
+        if let firstScalar = piece.unicodeScalars.first, skipChars.contains(firstScalar) {
+            for _ in 0..<4 {
+                guard let nudged = AXHelpers.asTextMarker(
+                    AXHelpers.copyParamAttr(target, "AXNextTextMarkerForTextMarker", param: tightStart)
+                ), !CFEqual(nudged, tightStart), !CFEqual(nudged, end) else { break }
+                let gapRange = AXTextMarkerRangeCreate(kCFAllocatorDefault, tightStart, nudged)
+                let gapStr = (AXHelpers.copyParamAttr(target, "AXStringForTextMarkerRange", param: gapRange) as? String) ?? ""
+                if gapStr.trimmingCharacters(in: skipChars).isEmpty {
+                    tightStart = nudged
+                } else {
+                    break
+                }
+            }
+        }
+        return AXTextMarkerRangeCreate(kCFAllocatorDefault, tightStart, end)
     }
 
     private static func buildWordMarkerSpans(

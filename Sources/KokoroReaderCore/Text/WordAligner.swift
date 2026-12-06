@@ -28,7 +28,7 @@ public struct WordAligner: Sendable {
         let tsNorms = timestamps.map { normalizeWord($0.word) }
 
         // Step 1: Greedy monotonic anchor matching with small forward lookahead
-        var matchedSourceIndex = Array<Int?>(repeating: nil, count: timestamps.count)
+        var matchedSourceRanges = Array<ClosedRange<Int>?>(repeating: nil, count: timestamps.count)
         var srcCursor = 0
 
         for tsIdx in 0..<timestamps.count {
@@ -38,8 +38,8 @@ public struct WordAligner: Sendable {
             // Search ahead within a bounded window so an expanded number/symbol doesn't skip too far
             let maxWindow = min(sourceTokens.count, srcCursor + 6)
             if let match = findMatch(norm: norm, in: sourceTokens, from: srcCursor, to: maxWindow) {
-                matchedSourceIndex[tsIdx] = match
-                srcCursor = match + 1
+                matchedSourceRanges[tsIdx] = match
+                srcCursor = match.upperBound + 1
             }
         }
 
@@ -51,9 +51,10 @@ public struct WordAligner: Sendable {
         var tsIdx = 0
         while tsIdx < timestamps.count {
             let ts = timestamps[tsIdx]
-            if let srcIdx = matchedSourceIndex[tsIdx] {
+            if let srcRange = matchedSourceRanges[tsIdx] {
+                let union = unionRanges(sourceTokens[srcRange.lowerBound].range, sourceTokens[srcRange.upperBound].range)
                 aligned.append(AlignedWord(
-                    sourceRange: sourceTokens[srcIdx].range,
+                    sourceRange: union,
                     startTime: ts.startTime,
                     endTime: ts.endTime,
                     spokenText: ts.word
@@ -64,13 +65,13 @@ public struct WordAligner: Sendable {
 
             // Collect contiguous run of unmatched timestamps
             let runStart = tsIdx
-            while tsIdx < timestamps.count && matchedSourceIndex[tsIdx] == nil {
+            while tsIdx < timestamps.count && matchedSourceRanges[tsIdx] == nil {
                 tsIdx += 1
             }
             let runEnd = tsIdx - 1
 
-            let prevSrc = (0..<runStart).reversed().compactMap { matchedSourceIndex[$0] }.first
-            let nextSrc = (tsIdx..<timestamps.count).compactMap { matchedSourceIndex[$0] }.first
+            let prevSrc = (0..<runStart).reversed().compactMap { matchedSourceRanges[$0]?.upperBound }.first
+            let nextSrc = (tsIdx..<timestamps.count).compactMap { matchedSourceRanges[$0]?.lowerBound }.first
 
             let spanRange: NSRange?
             if let p = prevSrc, let n = nextSrc, p + 1 < n {
@@ -123,100 +124,110 @@ public struct WordAligner: Sendable {
 
     // MARK: - Tokenization & Matching
 
-    private func tokenizeSource(_ text: String) -> [SourceToken] {
-        let ns = text as NSString
-        var tokens: [SourceToken] = []
-        var idx = 0
-        let length = ns.length
+    private static let surroundingPunctuation = CharacterSet(charactersIn: ".,!?;:\"'()[]{}“”‘’«»…•*")
+    private static let compoundSeparators: Set<Unicode.Scalar> = [
+        Unicode.Scalar(0x002D)!, // hyphen-minus (-)
+        Unicode.Scalar(0x2013)!, // en-dash (–)
+        Unicode.Scalar(0x2014)!, // em-dash (—)
+        Unicode.Scalar(0x002F)!  // slash (/)
+    ]
 
-        while idx < length {
+    private func tokenizeSource(_ text: String) -> [SourceToken] {
+        // Iterate over Unicode scalars rather than UTF-16 code units so non-BMP characters
+        // (mathematical alphanumeric symbols like `𝐿` U+1D43F / `𝑁` U+1D441, emoji, etc.)
+        // are decoded cleanly as whole scalars instead of stalling on UTF-16 surrogate halves.
+        let scalars = text.unicodeScalars
+        var tokens: [SourceToken] = []
+        var idx = scalars.startIndex
+        let end = scalars.endIndex
+
+        while idx < end {
             // Skip whitespace
-            while idx < length,
-                  let scalar = UnicodeScalar(ns.character(at: idx)),
-                  CharacterSet.whitespacesAndNewlines.contains(scalar) {
-                idx += 1
+            while idx < end && CharacterSet.whitespacesAndNewlines.contains(scalars[idx]) {
+                idx = scalars.index(after: idx)
             }
-            guard idx < length else { break }
+            guard idx < end else { break }
 
             let start = idx
-            while idx < length,
-                  let scalar = UnicodeScalar(ns.character(at: idx)),
-                  !CharacterSet.whitespacesAndNewlines.contains(scalar) {
-                idx += 1
+            while idx < end && !CharacterSet.whitespacesAndNewlines.contains(scalars[idx]) {
+                idx = scalars.index(after: idx)
             }
-
-            let rawRange = NSRange(location: start, length: idx - start)
-            let raw = ns.substring(with: rawRange)
 
             // Split hyphenated or slash-separated compound words (e.g. "cycle-space", "read/write")
             // into subtokens so Kokoro's word timestamps can highlight each half accurately.
-            let subRanges = splitCompoundToken(raw: raw, baseOffset: start)
+            let subRanges = splitCompoundToken(in: scalars, range: start..<idx)
             for subRange in subRanges {
-                let subStr = ns.substring(with: subRange)
-                let trimmedRange = trimSurroundingPunctuation(in: ns, range: subRange)
-                let finalRange = trimmedRange.length > 0 ? trimmedRange : subRange
-                let finalRaw = ns.substring(with: finalRange)
+                let trimmedRange = trimSurroundingPunctuation(in: scalars, range: subRange)
+                let finalRange = trimmedRange.lowerBound < trimmedRange.upperBound ? trimmedRange : subRange
+                let finalRaw = String(scalars[finalRange])
+                let fallbackRaw = finalRaw.isEmpty ? String(scalars[subRange]) : finalRaw
                 tokens.append(SourceToken(
-                    range: finalRange,
+                    range: NSRange(finalRange, in: text),
                     raw: finalRaw,
-                    normalized: normalizeWord(finalRaw.isEmpty ? subStr : finalRaw)
+                    normalized: normalizeWord(fallbackRaw)
                 ))
             }
         }
         return tokens
     }
 
-    private func splitCompoundToken(raw: String, baseOffset: Int) -> [NSRange] {
-        let ns = raw as NSString
-        var parts: [NSRange] = []
-        var partStart = 0
+    private func splitCompoundToken(
+        in scalars: String.UnicodeScalarView,
+        range: Range<String.UnicodeScalarView.Index>
+    ) -> [Range<String.UnicodeScalarView.Index>] {
+        var parts: [Range<String.UnicodeScalarView.Index>] = []
+        var partStart = range.lowerBound
+        var idx = range.lowerBound
 
-        for i in 0..<ns.length {
-            let ch = ns.character(at: i)
-            // Split on hyphen (-), en-dash (–), em-dash (—), or slash (/) when inside a word
-            let isSplitChar = (ch == 0x002D || ch == 0x2013 || ch == 0x2014 || ch == 0x002F)
-            if isSplitChar && i > partStart && i + 1 < ns.length {
-                parts.append(NSRange(location: baseOffset + partStart, length: i - partStart))
-                partStart = i + 1
+        while idx < range.upperBound {
+            let next = scalars.index(after: idx)
+            if Self.compoundSeparators.contains(scalars[idx]) && idx > partStart && next < range.upperBound {
+                parts.append(partStart..<idx)
+                partStart = next
             }
+            idx = next
         }
-        if partStart < ns.length {
-            parts.append(NSRange(location: baseOffset + partStart, length: ns.length - partStart))
+        if partStart < range.upperBound {
+            parts.append(partStart..<range.upperBound)
         }
-        return parts.isEmpty ? [NSRange(location: baseOffset, length: ns.length)] : parts
+        return parts.isEmpty ? [range] : parts
     }
 
-    private func trimSurroundingPunctuation(in ns: NSString, range: NSRange) -> NSRange {
-        var start = range.location
-        var end = range.location + range.length
-        let trimChars = CharacterSet(charactersIn: ".,!?;:\"'()[]{}“”‘’«»…•*")
+    private func trimSurroundingPunctuation(
+        in scalars: String.UnicodeScalarView,
+        range: Range<String.UnicodeScalarView.Index>
+    ) -> Range<String.UnicodeScalarView.Index> {
+        var start = range.lowerBound
+        var end = range.upperBound
 
-        while start < end,
-              let scalar = UnicodeScalar(ns.character(at: start)),
-              trimChars.contains(scalar) {
-            start += 1
+        while start < end && Self.surroundingPunctuation.contains(scalars[start]) {
+            start = scalars.index(after: start)
         }
-        while end > start,
-              let scalar = UnicodeScalar(ns.character(at: end - 1)),
-              trimChars.contains(scalar) {
-            end -= 1
+        while end > start {
+            let prev = scalars.index(before: end)
+            if Self.surroundingPunctuation.contains(scalars[prev]) {
+                end = prev
+            } else {
+                break
+            }
         }
-        return NSRange(location: start, length: max(0, end - start))
+        return start..<end
     }
 
     private func normalizeWord(_ word: String) -> String {
         let folded = word
+            .precomposedStringWithCompatibilityMapping
             .lowercased()
             .replacingOccurrences(of: "’", with: "'")
             .replacingOccurrences(of: "‘", with: "'")
         return String(folded.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == "'" })
     }
 
-    private func findMatch(norm: String, in tokens: [SourceToken], from start: Int, to end: Int) -> Int? {
+    private func findMatch(norm: String, in tokens: [SourceToken], from start: Int, to end: Int) -> ClosedRange<Int>? {
         // Exact normalized match first
         for i in start..<end {
             if tokens[i].normalized == norm {
-                return i
+                return i...i
             }
         }
         // Contraction / apostrophe-stripped match (e.g., "don't" vs "dont")
@@ -224,7 +235,28 @@ public struct WordAligner: Sendable {
         for i in start..<end {
             let tokStripped = tokens[i].normalized.replacingOccurrences(of: "'", with: "")
             if !tokStripped.isEmpty && tokStripped == stripped {
-                return i
+                return i...i
+            }
+        }
+        // Compound multi-subtoken match (e.g., Kokoro returning "supp-spurious-modes" or "N-cell"
+        // as one timestamp when the source was split into hyphen/slash subtokens).
+        if stripped.count >= 2 {
+            for i in start..<end {
+                let first = tokens[i].normalized.replacingOccurrences(of: "'", with: "")
+                guard !first.isEmpty, stripped.hasPrefix(first) else { continue }
+                var combined = first
+                let concatLimit = min(tokens.count, i + 12)
+                for j in (i + 1)..<concatLimit {
+                    let piece = tokens[j].normalized.replacingOccurrences(of: "'", with: "")
+                    guard !piece.isEmpty else { break }
+                    combined += piece
+                    if combined == stripped {
+                        return i...j
+                    }
+                    if !stripped.hasPrefix(combined) {
+                        break
+                    }
+                }
             }
         }
         // Prefix match for mild morphological/abbreviation differences (min 3 chars)
@@ -232,7 +264,7 @@ public struct WordAligner: Sendable {
             for i in start..<end {
                 let tokStripped = tokens[i].normalized.replacingOccurrences(of: "'", with: "")
                 if tokStripped.count >= 3 && (tokStripped.hasPrefix(stripped) || stripped.hasPrefix(tokStripped)) {
-                    return i
+                    return i...i
                 }
             }
         }

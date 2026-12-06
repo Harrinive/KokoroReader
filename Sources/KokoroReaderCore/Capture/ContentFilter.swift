@@ -113,6 +113,11 @@ public struct CodeBlockStopRule: ContentFilterRule {
                     return true
                 }
                 if Self.exactCodeClasses.contains(lower) {
+                    // Single-line inline `<code>` pills (`AXCodeStyleGroup`) sometimes carry `whitespace-pre`
+                    // to avoid wrapping; keep reading them unless a block-code ancestor or newline is present.
+                    if node.subrole == "AXCodeStyleGroup" && !text.contains("\n") && !text.contains("\r") {
+                        continue
+                    }
                     return true
                 }
                 if Self.codeClassKeywords.contains(where: { lower.contains($0) }) {
@@ -283,6 +288,7 @@ public struct EmbeddedCalloutSkipRule: ContentFilterRule {
 
 /// Skips blank lines or pure `\u{FFFC}` / symbol-only fragments.
 public struct EmptyOrNoiseSkipRule: ContentFilterRule {
+    public static let skipReason = "non-speakable whitespace/symbols"
     public let name = "EmptyOrNoiseSkipRule"
 
     public init() {}
@@ -297,7 +303,7 @@ public struct EmptyOrNoiseSkipRule: ContentFilterRule {
         let cleaned = SentenceSegmenter.sanitizeForSpeech(text)
         let hasAlnum = cleaned.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
         if !hasAlnum {
-            return .skip(reason: "non-speakable whitespace/symbols")
+            return .skip(reason: Self.skipReason)
         }
         return nil
     }

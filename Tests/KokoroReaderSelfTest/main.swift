@@ -80,6 +80,16 @@ runSuite("SentenceSegmenter") {
         let refined = segmenter.refineSliceForFastStart(first, in: unpunctuated, maxLength: 150)
         expect(refined.count == 1, "Unpunctuated sentence should not be split mid-phrase by fast-start, got \(refined.count)")
     }
+
+    // Mathematical Alphanumeric Symbols (non-BMP surrogate pairs) & Planck h fold cleanly for speech
+    // while keeping displayText UTF-16 ranges and ordinary superscripts/h-bar intact.
+    let mathSentence = "Open 𝑁-cell matrix 𝐋 = 𝐿 a + 𝐷 𝑇 𝐿 s 𝐷 with 𝛼, 𝜋, 𝜔, ℎ, ℏ, and x² − 1."
+    let mathSlices = segmenter.segment(mathSentence)
+    expect(mathSlices.count == 1, "Expected 1 math sentence slice, got \(mathSlices.count)")
+    if let ms = mathSlices.first {
+        expect((mathSentence as NSString).substring(with: ms.utf16Range) == ms.displayText, "Math sentence UTF-16 round-trip mismatch")
+        expect(ms.spokenText == "Open N-cell matrix L = L a + D T L s D with α, π, ω, h, ℏ, and x² − 1.", "Math sanitizeForSpeech mismatch: \(ms.spokenText)")
+    }
 }
 
 // MARK: - 2. WordAligner
@@ -129,6 +139,59 @@ runSuite("WordAligner") {
     expect(WordAligner.activeWord(at: 0.2, in: activeWords)?.spokenText == "Hello", "Active word at 0.2s")
     expect(WordAligner.activeWord(at: 0.45, in: activeWords)?.spokenText == "Hello", "Active word gap hold at 0.45s")
     expect(WordAligner.activeWord(at: 0.7, in: activeWords)?.spokenText == "world", "Active word at 0.7s")
+
+    // Regression: non-BMP UTF-16 surrogate pairs (MathML `𝐿`, `𝑁`, `𝐷`, `𝑇`, emoji) must never infinite-loop,
+    // must preserve exact UTF-16 lengths (2 code units per astral scalar), and match NFKC-normalized timestamps.
+    let singleMath = aligner.align(
+        displayText: "𝐿",
+        timestamps: [WordTimestamp(word: "L", startTime: 0.0, endTime: 0.5)]
+    )
+    expect(singleMath.count == 1, "Single surrogate-pair math token should align to 1 word")
+    expect(singleMath.first?.sourceRange == NSRange(location: 0, length: 2), "Expected UTF-16 range {0, 2} for 𝐿, got \(String(describing: singleMath.first?.sourceRange))")
+
+    let fullMathCode = "Across Notes/supp-spurious-modes, two open 𝑁-cell matrix 𝐿 = 𝐿 a + 𝐷 𝑇 𝐿 s 𝐷"
+    let fullMathTS: [WordTimestamp] = [
+        WordTimestamp(word: "Across", startTime: 0.0, endTime: 0.3),
+        WordTimestamp(word: "Notes", startTime: 0.3, endTime: 0.5),
+        WordTimestamp(word: "slash", startTime: 0.5, endTime: 0.7),
+        WordTimestamp(word: "supp-spurious-modes", startTime: 0.7, endTime: 1.5),
+        WordTimestamp(word: ",", startTime: 1.5, endTime: 1.6),
+        WordTimestamp(word: "two", startTime: 1.6, endTime: 1.8),
+        WordTimestamp(word: "open", startTime: 1.8, endTime: 2.0),
+        WordTimestamp(word: "N-cell", startTime: 2.0, endTime: 2.4),
+        WordTimestamp(word: "matrix", startTime: 2.4, endTime: 2.8),
+        WordTimestamp(word: "L", startTime: 2.8, endTime: 3.0),
+        WordTimestamp(word: "equals", startTime: 3.0, endTime: 3.2),
+        WordTimestamp(word: "L", startTime: 3.2, endTime: 3.4),
+        WordTimestamp(word: "a", startTime: 3.4, endTime: 3.5),
+        WordTimestamp(word: "plus", startTime: 3.5, endTime: 3.7),
+        WordTimestamp(word: "D", startTime: 3.7, endTime: 3.9),
+        WordTimestamp(word: "T", startTime: 3.9, endTime: 4.1),
+        WordTimestamp(word: "L", startTime: 4.1, endTime: 4.3),
+        WordTimestamp(word: "s", startTime: 4.3, endTime: 4.5),
+        WordTimestamp(word: "D", startTime: 4.5, endTime: 4.7)
+    ]
+    let fullAligned = aligner.align(displayText: fullMathCode, timestamps: fullMathTS)
+    let fullNS = fullMathCode as NSString
+    expect(fullAligned.count == fullMathTS.count, "Full math/code aligned count mismatch")
+    expect(fullNS.substring(with: fullAligned[1].sourceRange) == "Notes", "Expected 'Notes', got \(fullNS.substring(with: fullAligned[1].sourceRange))")
+    expect(fullNS.substring(with: fullAligned[3].sourceRange) == "supp-spurious-modes", "Expected full compound inline code 'supp-spurious-modes', got \(fullNS.substring(with: fullAligned[3].sourceRange))")
+    expect(fullNS.substring(with: fullAligned[7].sourceRange) == "𝑁-cell", "Expected '𝑁-cell', got \(fullNS.substring(with: fullAligned[7].sourceRange))")
+    expect(fullNS.substring(with: fullAligned[9].sourceRange) == "𝐿", "Expected first '𝐿', got \(fullNS.substring(with: fullAligned[9].sourceRange))")
+    expect(fullNS.substring(with: fullAligned[10].sourceRange) == "=", "Expected bridged '=', got \(fullNS.substring(with: fullAligned[10].sourceRange))")
+    expect(fullNS.substring(with: fullAligned[13].sourceRange) == "+", "Expected bridged '+', got \(fullNS.substring(with: fullAligned[13].sourceRange))")
+    expect(fullNS.substring(with: fullAligned[18].sourceRange) == "𝐷", "Expected final '𝐷', got \(fullNS.substring(with: fullAligned[18].sourceRange))")
+
+    let emojiText = "Check 🚀 status"
+    let emojiAligned = aligner.align(
+        displayText: emojiText,
+        timestamps: [
+            WordTimestamp(word: "Check", startTime: 0.0, endTime: 0.3),
+            WordTimestamp(word: "status", startTime: 0.3, endTime: 0.6)
+        ]
+    )
+    expect((emojiText as NSString).substring(with: emojiAligned[0].sourceRange) == "Check", "Emoji prefix mismatch")
+    expect((emojiText as NSString).substring(with: emojiAligned[1].sourceRange) == "status", "Emoji suffix mismatch")
 }
 
 // MARK: - 3. ContentFilter & AX Geometry
@@ -274,6 +337,33 @@ runSuite("ContentFilter & AX Geometry") {
         "Inline code span (AXCodeStyleGroup + whitespace-pre-wrap) must NOT stop reading"
     )
 
+    // Single-line inline `<code>` pill using `whitespace-pre` must READ, while multiline or `<pre class="whitespace-pre">` still stops
+    let inlinePreCodeAncestors = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXCodeStyleGroup", domClasses: ["whitespace-pre"]),
+        AXNodeDescriptor(role: "AXGroup")
+    ]
+    expect(
+        filter.evaluate(text: "Notes/supp-spurious-modes", ancestors: inlinePreCodeAncestors, originAncestors: normalOrigin, appInfo: vscodeApp, settings: .default)
+            == .read,
+        "Single-line inline AXCodeStyleGroup with whitespace-pre must NOT stop reading"
+    )
+    expect(
+        filter.evaluate(text: "line1\nline2", ancestors: inlinePreCodeAncestors, originAncestors: normalOrigin, appInfo: vscodeApp, settings: .default)
+            == .stop(.codeBlockEncountered),
+        "Multi-line AXCodeStyleGroup with whitespace-pre MUST stop as code block"
+    )
+    let preBlockAncestors = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXCodeStyleGroup"),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["whitespace-pre"])
+    ]
+    expect(
+        filter.evaluate(text: "x = 1", ancestors: preBlockAncestors, originAncestors: normalOrigin, appInfo: vscodeApp, settings: .default)
+            == .stop(.codeBlockEncountered),
+        "Outer <pre class='whitespace-pre'> wrapping code MUST stop as code block"
+    )
+
     // Antigravity: message-end boundaries (.files-changed-header, AXFieldset, .agy-user-bubble, .surface-composer)
     let filesChangedAncestors = [
         AXNodeDescriptor(role: "AXStaticText"),
@@ -318,6 +408,135 @@ runSuite("ContentFilter & AX Geometry") {
     } else {
         expect(false, "Expected .sr-only chrome to be skipped")
     }
+}
+
+// MARK: - 3b. InlineBlockCoalescer (Inline Code / Bold / MathML)
+
+runSuite("InlineBlockCoalescer") {
+    let pNode = AXNodeDescriptor(role: "AXGroup")
+    let flexCol = AXNodeDescriptor(role: "AXGroup", domClasses: ["relative", "flex", "flex-col", "gap-y-3"])
+
+    let plainChain = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXStaticText"),
+        pNode,
+        flexCol
+    ]
+    expect(InlineBlockCoalescer.enclosingBlockIndex(in: plainChain) == 2, "Plain text should resolve to <p> at index 2")
+
+    let inlineCodeChain = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXCodeStyleGroup", domClasses: ["whitespace-pre-wrap"]),
+        pNode,
+        flexCol
+    ]
+    expect(InlineBlockCoalescer.enclosingBlockIndex(in: inlineCodeChain) == 2, "Inline code should resolve to <p> at index 2")
+
+    // Deep KaTeX/MathML chain including a bare generic `<semantics>` AXGroup between `<mrow>` and `<math>`
+    let katexInlineChain = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXMathIdentifier"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXMathSubscriptSuperscript"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXMathRow"),
+        AXNodeDescriptor(role: "AXGroup"), // bare <semantics> wrapper
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXDocumentMath"),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["katex-mathml"]),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["katex"]),
+        pNode,
+        flexCol
+    ]
+    expect(InlineBlockCoalescer.enclosingBlockIndex(in: katexInlineChain) == 8, "Inline KaTeX MathML should resolve past <semantics>/.katex to <p> at index 8")
+
+    // Display math stops at `.katex-display` so it merges its own tokens without fusing into adjacent <p>
+    let katexDisplayChain = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXMathIdentifier"),
+        AXNodeDescriptor(role: "AXGroup"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXDocumentMath"),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["katex"]),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["katex-display"]),
+        flexCol
+    ]
+    expect(InlineBlockCoalescer.enclosingBlockIndex(in: katexDisplayChain) == 5, "Display math should stop at .katex-display at index 5")
+
+    // Table cell stops at AXCell; root/layout containers return nil
+    let cellChain = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXMathIdentifier"),
+        AXNodeDescriptor(role: "AXCell"),
+        AXNodeDescriptor(role: "AXRow")
+    ]
+    expect(InlineBlockCoalescer.enclosingBlockIndex(in: cellChain) == 2, "Inline math inside table cell should stop at AXCell")
+
+    let bareInFlexCol = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        flexCol
+    ]
+    expect(InlineBlockCoalescer.enclosingBlockIndex(in: bareInFlexCol) == nil, "Text directly inside flex-col must not coalesce across siblings")
+
+    let cardLinkChain = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup"), // inner <div> inside <a>
+        AXNodeDescriptor(role: "AXLink"),
+        pNode
+    ]
+    expect(InlineBlockCoalescer.enclosingBlockIndex(in: cardLinkChain) == 1, "Block-level <div> inside <a> card link must stay separate")
+
+    // Reconstruct the exact fragmented sentence observed in VS Code AX log
+    let pieces: [InlineBlockCoalescer.Piece] = [
+        .init(text: "Across ", isMath: false),
+        .init(text: "Notes/supp-spurious-modes, two open ", isMath: false),
+        .init(text: "𝑁", isMath: true),
+        .init(text: "-cell 1D realizations are compared that share the ", isMath: false),
+        .init(text: "exact same bare port inductance matrix", isMath: false),
+        .init(text: "𝐿", isMath: true),
+        .init(text: "=", isMath: true),
+        .init(text: "𝐿", isMath: true),
+        .init(text: "a", isMath: true),
+        .init(text: "+", isMath: true),
+        .init(text: "𝐷", isMath: true),
+        .init(text: "𝑇", isMath: true),
+        .init(text: "𝐿", isMath: true),
+        .init(text: "s", isMath: true),
+        .init(text: "𝐷", isMath: true),
+        .init(text: " (and thus ", isMath: false),
+        .init(text: "𝑝", isMath: true),
+        .init(text: "c", isMath: true),
+        .init(text: "=", isMath: true),
+        .init(text: "0", isMath: true),
+        .init(text: ").", isMath: false)
+    ]
+    let joined = InlineBlockCoalescer.join(pieces)
+    let expectedJoined = "Across Notes/supp-spurious-modes, two open 𝑁-cell 1D realizations are compared that share the exact same bare port inductance matrix 𝐿 = 𝐿 a + 𝐷 𝑇 𝐿 s 𝐷 (and thus 𝑝 c = 0)."
+    expect(joined.combined == expectedJoined, "Coalesced math/code text mismatch: \(joined.combined)")
+    let joinedNS = joined.combined as NSString
+    for (i, piece) in pieces.enumerated() {
+        let slice = joinedNS.substring(with: NSRange(location: joined.offsets[i], length: (piece.text as NSString).length))
+        expect(slice == piece.text, "Coalesced UTF-16 offset mismatch at piece \(i): got '\(slice)', expected '\(piece.text)'")
+    }
+
+    // Decimals & mid-word bold formatting stay unspaced
+    let decimalJoin = InlineBlockCoalescer.join([
+        .init(text: "2", isMath: true),
+        .init(text: ".", isMath: true),
+        .init(text: "5", isMath: true)
+    ])
+    expect(decimalJoin.combined == "2.5", "Decimal join mismatch: \(decimalJoin.combined)")
+    let boldSplitJoin = InlineBlockCoalescer.join([
+        .init(text: "re", isMath: false),
+        .init(text: "use", isMath: false)
+    ])
+    expect(boldSplitJoin.combined == "reuse", "Mid-word bold join mismatch: \(boldSplitJoin.combined)")
+
+    // Fast-start boundary never cuts mid-equation, cuts cleanly at ` (` after exiting math
+    expect(
+        !InlineBlockCoalescer.isCleanFastStartBoundary(prevText: "𝑇", prevIsMath: true, nextText: "𝐿", nextIsMath: true),
+        "Fast-start must not cut mid-equation"
+    )
+    expect(
+        InlineBlockCoalescer.isCleanFastStartBoundary(prevText: "𝐷", prevIsMath: true, nextText: " (and thus ", nextIsMath: false),
+        "Fast-start should cut cleanly right after math before parenthetical"
+    )
 }
 
 // MARK: - 4. ReadingEngine Serial Synthesis & Table Lookahead
