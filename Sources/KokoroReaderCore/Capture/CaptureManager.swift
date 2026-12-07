@@ -27,27 +27,37 @@ public final class CaptureManager {
         adapters.sort { $0.priority > $1.priority }
     }
 
-    /// Capture the current selection in the frontmost application.
-    public func captureFrontmostSelection(settings: ReaderSettings) -> DocumentSession? {
+    /// Snapshot metadata for the currently frontmost application (call on main thread).
+    public func frontmostAppInfo() -> CapturedAppInfo? {
         guard let front = NSWorkspace.shared.frontmostApplication else {
             return nil
         }
-        let appInfo = CapturedAppInfo(
+        return CapturedAppInfo(
             pid: front.processIdentifier,
             bundleIdentifier: front.bundleIdentifier ?? "",
             localizedName: front.localizedName ?? "Unknown"
         )
+    }
+
+    /// Capture the current selection in the frontmost application.
+    public func captureFrontmostSelection(settings: ReaderSettings) -> DocumentSession? {
+        guard let appInfo = frontmostAppInfo() else {
+            return nil
+        }
         return captureSelection(from: appInfo, settings: settings)
     }
 
     public func captureSelection(from app: CapturedAppInfo, settings: ReaderSettings) -> DocumentSession? {
+        let startTime = CFAbsoluteTimeGetCurrent()
         for adapter in adapters where adapter.canHandle(app: app) {
             if let session = adapter.captureSelection(app: app, settings: settings) {
-                AXHelpers.diagLog("[CaptureManager] app=\(app.localizedName) (\(app.bundleIdentifier)) adapter=\(session.adapterName) initialSentences=\(session.initialSentences.count)")
+                let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startTime) * 1000).rounded())
+                AXHelpers.diagLog("[CaptureManager] app=\(app.localizedName) (\(app.bundleIdentifier)) adapter=\(session.adapterName) initialSentences=\(session.initialSentences.count) captureMs=\(elapsedMs)")
                 return session
             }
         }
-        AXHelpers.diagLog("[CaptureManager] No adapter captured selection for app=\(app.localizedName) (\(app.bundleIdentifier))")
+        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startTime) * 1000).rounded())
+        AXHelpers.diagLog("[CaptureManager] No adapter captured selection for app=\(app.localizedName) (\(app.bundleIdentifier)) captureMs=\(elapsedMs)")
         return nil
     }
 
@@ -74,13 +84,15 @@ public final class CaptureManager {
         settings: ReaderSettings,
         existingFingerprint: SelectionFingerprint?
     ) -> DocumentSession? {
+        let startTime = CFAbsoluteTimeGetCurrent()
         var sawConfirmedEmpty = false
 
         // Pass 1: non-intrusive adapters (AX TextMarker / AX TextRange / custom non-intrusive adapters)
         for adapter in adapters where !adapter.isIntrusiveFallback && adapter.canHandle(app: app) {
             switch adapter.probeSelection(app: app, settings: settings, existingFingerprint: existingFingerprint) {
             case .captured(let session):
-                AXHelpers.diagLog("[CaptureManager] probe captured new selection app=\(app.localizedName) adapter=\(session.adapterName) initialSentences=\(session.initialSentences.count)")
+                let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startTime) * 1000).rounded())
+                AXHelpers.diagLog("[CaptureManager] probe captured new selection app=\(app.localizedName) adapter=\(session.adapterName) initialSentences=\(session.initialSentences.count) captureMs=\(elapsedMs)")
                 return session
             case .unchanged:
                 AXHelpers.diagLog("[CaptureManager] probe selection unchanged app=\(app.localizedName) adapter=\(adapter.name)")

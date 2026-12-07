@@ -39,6 +39,28 @@ public enum AXHelpers {
 
     private static let frameworkCacheLock = NSLock()
     private static var webFrameworkCache: [String: Bool] = [:]
+    private static var confirmedWebAXPIDs: Set<pid_t> = []
+
+    /// Record that `pid` has a live `AXWebArea` / marker container, so subsequent captures
+    /// can skip redundant `AXEnhancedUserInterface` / `AXManualAccessibility` writes.
+    public static func markWebAccessibilityConfirmed(for pid: pid_t) {
+        frameworkCacheLock.lock()
+        confirmedWebAXPIDs.insert(pid)
+        frameworkCacheLock.unlock()
+    }
+
+    public static func clearWebAccessibilityConfirmed(for pid: pid_t) {
+        frameworkCacheLock.lock()
+        confirmedWebAXPIDs.remove(pid)
+        frameworkCacheLock.unlock()
+    }
+
+    public static func isWebAccessibilityConfirmed(for pid: pid_t) -> Bool {
+        frameworkCacheLock.lock()
+        let ok = confirmedWebAXPIDs.contains(pid)
+        frameworkCacheLock.unlock()
+        return ok
+    }
 
     /// Inspects the app bundle's `Contents/Frameworks` (cached per bundle ID) to detect
     /// Electron / Chromium / CEF apps automatically without maintaining an exhaustive bundle list.
@@ -70,17 +92,52 @@ public enum AXHelpers {
         return detected
     }
 
+    /// Default per-call Mach IPC timeout applied to AXUIElements so a stalled browser/Electron
+    /// renderer can never hang KokoroReader for macOS's 6-second default timeout.
+    public static let defaultMessagingTimeoutSeconds: Float = 1.0
+
+    public static func applyDefaultTimeout(_ element: AXUIElement, seconds: Float = defaultMessagingTimeoutSeconds) {
+        _ = AXUIElementSetMessagingTimeout(element, seconds)
+    }
+
+    public static func applicationElement(for pid: pid_t, timeout: Float = defaultMessagingTimeoutSeconds) -> AXUIElement {
+        let appEl = AXUIElementCreateApplication(pid)
+        applyDefaultTimeout(appEl, seconds: timeout)
+        return appEl
+    }
+
+    /// True for Chromium / Electron / CEF apps that require `AXEnhancedUserInterface` /
+    /// `AXManualAccessibility` to expose their renderer AX tree.
+    public static func needsManualWebAXActivation(_ appInfo: CapturedAppInfo) -> Bool {
+        appInfo.isChromiumOrElectron || hasEmbeddedWebFramework(appInfo: appInfo)
+    }
+
     public static func isWebEngineApp(_ appInfo: CapturedAppInfo) -> Bool {
-        appInfo.isChromiumOrElectron || appInfo.isBrowser || hasEmbeddedWebFramework(appInfo: appInfo)
+        needsManualWebAXActivation(appInfo) || appInfo.isBrowser
     }
 
     /// Enable Chromium / Electron accessibility trees on demand so `AXSelectedTextMarkerRange`
-    /// and `AXBoundsForTextMarkerRange` become available in Chrome, Arc, VS Code, and Claude Desktop.
-    public static func enableWebAccessibilityIfNeeded(appElement: AXUIElement, appInfo: CapturedAppInfo) {
-        if isWebEngineApp(appInfo) {
-            _ = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-            _ = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    /// and `AXBoundsForTextMarkerRange` become available in Chrome, Arc, VS Code, Slack, and Claude Desktop.
+    /// Returns `true` if AX activation attributes were actively written (cold activation or forced refresh).
+    @discardableResult
+    public static func enableWebAccessibilityIfNeeded(
+        appElement: AXUIElement,
+        appInfo: CapturedAppInfo,
+        force: Bool = false
+    ) -> Bool {
+        guard needsManualWebAXActivation(appInfo) else { return false }
+        if !force && isWebAccessibilityConfirmed(for: appInfo.pid) {
+            return false
         }
+        if !force,
+           let enhanced = (copyAttr(appElement, "AXEnhancedUserInterface") as? NSNumber)?.boolValue,
+           enhanced {
+            markWebAccessibilityConfirmed(for: appInfo.pid)
+            return false
+        }
+        _ = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        return true
     }
 
     // MARK: - Typed Attribute Accessors
@@ -165,7 +222,7 @@ public enum AXHelpers {
     }
 
     public static func focusedWindowFrame(for pid: pid_t) -> CGRect? {
-        let appEl = AXUIElementCreateApplication(pid)
+        let appEl = applicationElement(for: pid)
         guard let win = elementAttr(appEl, kAXFocusedWindowAttribute)
             ?? elementAttr(appEl, kAXMainWindowAttribute) else { return nil }
         if let frame = asRect(copyAttr(win, "AXFrame")) {
@@ -183,7 +240,7 @@ public enum AXHelpers {
         return nil
     }
 
-    public static func findAncestor(_ element: AXUIElement, matchingRole role: String, maxDepth: Int = 25) -> AXUIElement? {
+    public static func findAncestor(_ element: AXUIElement, matchingRole role: String, maxDepth: Int = 40) -> AXUIElement? {
         var current: AXUIElement? = element
         for _ in 0..<maxDepth {
             guard let el = current else { return nil }
@@ -260,6 +317,38 @@ public enum AXHelpers {
         return results
     }
 
+    private static let descriptorAndParentAttrs: CFArray = [
+        kAXRoleAttribute,
+        kAXSubroleAttribute,
+        kAXRoleDescriptionAttribute,
+        "AXDOMIdentifier",
+        "AXDOMClassList",
+        kAXTitleAttribute,
+        kAXParentAttribute
+    ] as CFArray
+
+    /// Fetch all descriptor metadata + parent element in a single Mach IPC call via
+    /// `AXUIElementCopyMultipleAttributeValues`, falling back cleanly if the target app omits batching.
+    public static func descriptorAndParent(
+        for element: AXUIElement
+    ) -> (descriptor: AXNodeDescriptor, parent: AXUIElement?) {
+        var valuesRef: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(element, descriptorAndParentAttrs, [], &valuesRef)
+        if err == .success, let arr = valuesRef as? [AnyObject], arr.count == 7 {
+            let desc = AXNodeDescriptor(
+                role: (arr[0] as? String) ?? "",
+                subrole: (arr[1] as? String) ?? "",
+                roleDescription: (arr[2] as? String) ?? "",
+                domIdentifier: (arr[3] as? String) ?? "",
+                domClasses: (arr[4] as? [String]) ?? [],
+                title: (arr[5] as? String) ?? ""
+            )
+            let parent = asElement(arr[6])
+            return (desc, parent)
+        }
+        return (descriptor(for: element), elementAttr(element, kAXParentAttribute))
+    }
+
     public static func descriptor(for element: AXUIElement) -> AXNodeDescriptor {
         AXNodeDescriptor(
             role: stringAttr(element, kAXRoleAttribute) ?? "",
@@ -276,22 +365,23 @@ public enum AXHelpers {
     /// outer `AXTabGroup`) from leaking into webpage DOM content-filter decisions.
     public static func ancestorChain(
         for element: AXUIElement,
-        maxDepth: Int = 12
+        maxDepth: Int = 32
     ) -> [(element: AXUIElement, descriptor: AXNodeDescriptor)] {
         var result: [(element: AXUIElement, descriptor: AXNodeDescriptor)] = []
+        result.reserveCapacity(min(maxDepth, 24))
         var current: AXUIElement? = element
         for _ in 0..<maxDepth {
             guard let el = current else { break }
-            let desc = descriptor(for: el)
+            let (desc, parent) = descriptorAndParent(for: el)
             result.append((el, desc))
             if desc.role == "AXWebArea" || desc.role == "AXWindow" || desc.role == "AXApplication" { break }
-            current = elementAttr(el, kAXParentAttribute)
+            current = parent
         }
         return result
     }
 
     /// Collect descriptors walking upward from `element` toward the document boundary (`AXWebArea` / `AXWindow`).
-    public static func ancestorDescriptors(for element: AXUIElement, maxDepth: Int = 12) -> [AXNodeDescriptor] {
+    public static func ancestorDescriptors(for element: AXUIElement, maxDepth: Int = 32) -> [AXNodeDescriptor] {
         ancestorChain(for: element, maxDepth: maxDepth).map(\.descriptor)
     }
 
@@ -351,8 +441,14 @@ public enum AXHelpers {
 
     // MARK: - Lightweight Diagnostic Log (/tmp/kokororeader.log)
 
+    private static let diagLogLock = NSLock()
+    private static let diagDateFormatter = ISO8601DateFormatter()
+
     public static func diagLog(_ message: String) {
-        let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(message)\n"
+        diagLogLock.lock()
+        defer { diagLogLock.unlock() }
+
+        let line = "[\(diagDateFormatter.string(from: Date()))] \(message)\n"
         let url = URL(fileURLWithPath: "/tmp/kokororeader.log")
         if let data = line.data(using: .utf8) {
             if FileManager.default.fileExists(atPath: url.path),

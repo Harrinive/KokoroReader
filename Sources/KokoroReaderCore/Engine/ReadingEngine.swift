@@ -35,13 +35,18 @@ public final class ReadingEngine {
     private var synthesisWaiters: [UUID: [(UUID, CheckedContinuation<(SynthesizedAudio, [AlignedWord]), Error>)]] = [:]
     private var activePlaybackTask: Task<Void, Never>?
 
-    // Dedicated serial background queue for AX continuation stepping so stale-cursor
-    // recovery or table transitions never block MainActor playback/highlighting.
+    // Dedicated serial background queues so AX/clipboard capture and continuation stepping
+    // never freeze MainActor UI, HUD updates, or hotkey cancellation.
+    private let captureQueue = DispatchQueue(
+        label: "com.harry.kokororeader.capture",
+        qos: .userInitiated
+    )
     private let continuationQueue = DispatchQueue(
         label: "com.harry.kokororeader.continuation",
         qos: .userInitiated
     )
-    private var isFetchingContinuation: Bool = false
+    private var continuationFetchGeneration: Int? = nil
+    private var isFetchingContinuation: Bool { continuationFetchGeneration == sessionGeneration }
     private var continuationWaiters: [CheckedContinuation<Void, Never>] = []
 
     // Highlight synchronization clock
@@ -70,8 +75,21 @@ public final class ReadingEngine {
         if let provider = ttsProvider {
             self.ttsProvider = provider
         } else {
-            let initialURL = settings.baseURL
-            self.ttsProvider = KokoroFastAPIProvider(baseURL: initialURL)
+            let urlBox = BaseURLBox(settings.baseURL)
+            self.baseURLBox = urlBox
+            self.ttsProvider = KokoroFastAPIProvider(baseURLProvider: { urlBox.value })
+        }
+    }
+
+    private var baseURLBox: BaseURLBox?
+
+    private final class BaseURLBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _value: String
+        init(_ initial: String) { self._value = initial }
+        var value: String {
+            get { lock.lock(); defer { lock.unlock() }; return _value }
+            set { lock.lock(); defer { lock.unlock() }; _value = newValue }
         }
     }
 
@@ -94,8 +112,13 @@ public final class ReadingEngine {
     public func updateSettings(_ transform: (inout ReaderSettings) -> Void) {
         let oldVoice = settings.voice
         let oldSpeed = settings.speed
+        let oldBaseURL = settings.baseURL
         transform(&settings)
         settings.save()
+
+        if settings.baseURL != oldBaseURL {
+            baseURLBox?.value = settings.baseURL
+        }
 
         // Speed is applied live via pitch-preserving AVAudioUnitTimePitch, so changing speed
         // takes effect immediately mid-sentence without invalidating prefetched 1.0x audio!
@@ -158,17 +181,32 @@ public final class ReadingEngine {
         state = .capturing
         emitSnapshot()
 
-        // Capture must inspect frontmost app synchronously right after hotkey press
-        guard let session = captureManager.captureFrontmostSelection(settings: settings),
-              !session.initialSentences.isEmpty else {
-            state = .error("No selected text found")
+        // Snapshot frontmost app synchronously on MainActor right after hotkey press, then run
+        // AX/clipboard capture off MainActor so cold Electron retries never freeze the UI or
+        // block cancellation via a second Option+Esc press.
+        guard let appInfo = captureManager.frontmostAppInfo() else {
+            state = .error("No active application found")
             emitSnapshot()
-            // Clear transient error state back to idle after a brief moment
             scheduleErrorReset(for: gen)
             return
         }
 
-        beginSession(session, generation: gen)
+        let currentSettings = settings
+        nonisolated(unsafe) let manager = captureManager
+        captureQueue.async { [weak self] in
+            let session = manager.captureSelection(from: appInfo, settings: currentSettings)
+            nonisolated(unsafe) let capturedSession = session
+            Task { @MainActor [weak self] in
+                guard let self = self, self.sessionGeneration == gen else { return }
+                guard let session = capturedSession, !session.initialSentences.isEmpty else {
+                    self.state = .error("No selected text found")
+                    self.emitSnapshot()
+                    self.scheduleErrorReset(for: gen)
+                    return
+                }
+                self.beginSession(session, generation: gen)
+            }
+        }
     }
 
     public func togglePauseResume() {
@@ -381,7 +419,7 @@ public final class ReadingEngine {
         for cont in pendingCont {
             cont.resume()
         }
-        isFetchingContinuation = false
+        continuationFetchGeneration = nil
 
         stopHighlightTimer()
         audioPlayer.stop()
@@ -456,11 +494,17 @@ public final class ReadingEngine {
         //    ready the instant sentence #0 finishes synthesizing (without firing competing HTTP calls).
         ensureLookaheadQueuedAsync(from: index, generation: generation)
 
+        let playStartTime = CFAbsoluteTimeGetCurrent()
         activePlaybackTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
             do {
                 let (audio, aligned) = try await self.awaitSynthesized(for: sentence, generation: generation)
                 guard self.sessionGeneration == generation, !Task.isCancelled else { return }
+
+                if index == 0 {
+                    let ttsWaitMs = Int(((CFAbsoluteTimeGetCurrent() - playStartTime) * 1000).rounded())
+                    AXHelpers.diagLog("[ReadingEngine] firstSentenceReady app=\(self.activeSession?.appInfo.localizedName ?? "?") chars=\(sentence.spokenText.count) waitMs=\(ttsWaitMs)")
+                }
 
                 self.activeAlignedWords = aligned
                 self.lastEmittedWord = aligned.first
@@ -581,15 +625,16 @@ public final class ReadingEngine {
             return
         }
 
-        isFetchingContinuation = true
+        continuationFetchGeneration = generation
         let currentSettings = settings
         nonisolated(unsafe) let sessionRef = session
 
         continuationQueue.async { [weak self] in
             let result = sessionRef.fetchNextChunk(settings: currentSettings)
+            nonisolated(unsafe) let chunkResult = result
             Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                self.isFetchingContinuation = false
+                guard let self = self, self.sessionGeneration == generation else { return }
+                self.continuationFetchGeneration = nil
 
                 let waiters = self.continuationWaiters
                 self.continuationWaiters.removeAll()
@@ -599,9 +644,7 @@ public final class ReadingEngine {
                     }
                 }
 
-                guard self.sessionGeneration == generation else { return }
-
-                switch result {
+                switch chunkResult {
                 case .sentences(let more) where !more.isEmpty:
                     self.queue.append(contentsOf: more)
                     if self.state == .speaking || self.state == .loading {

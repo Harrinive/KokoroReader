@@ -936,18 +936,21 @@ runSuite("Gecko Capabilities & llm-for-zotero Boundaries") {
     expect(emptyCaps == .standard, "Empty param attrs should yield .standard")
     expect(!emptyCaps.isGeckoStyle, ".standard must not be flagged as Gecko-style")
 
-    // Safari / Chromium advertise NextParagraphEnd + NextWordEnd
+    // Safari / Chromium advertise NextParagraphEnd + NextWordEnd (and Chromium also advertises
+    // a per-node-local AXIndexForTextMarker, which must NOT be treated as a global document index)
     let chromiumCaps = TextMarkerCapabilities(parameterizedAttributes: [
         "AXNextParagraphEndTextMarkerForTextMarker",
         "AXParagraphTextMarkerRangeForTextMarker",
         "AXNextWordEndTextMarkerForTextMarker",
         "AXRightWordTextMarkerRangeForTextMarker",
+        "AXIndexForTextMarker",
         "AXStringForTextMarkerRange",
         "AXBoundsForTextMarkerRange"
     ])
     expect(!chromiumCaps.preferParagraphRange, "Chromium should keep AXNextParagraphEndTextMarkerForTextMarker")
     expect(!chromiumCaps.preferRightWordRange, "Chromium should keep AXNextWordEndTextMarkerForTextMarker")
     expect(!chromiumCaps.isGeckoStyle, "Chromium must not be flagged as Gecko-style")
+    expect(!chromiumCaps.supportsIndexForMarker, "Chromium AXIndexForTextMarker is node-local and must not be enabled as global index")
 
     // Gecko (Zotero, Firefox) omits NextParagraphEnd & NextWordEnd and exposes range-based attributes + index
     let geckoCaps = TextMarkerCapabilities(parameterizedAttributes: [
@@ -1097,6 +1100,241 @@ runSuite("Gecko Capabilities & llm-for-zotero Boundaries") {
         InlineBlockCoalescer.candidateBlockIndices(in: geckoMathInLi) == [4, 5, 6],
         "Gecko inline math candidateBlockIndices should reach <li> at index 6 without crossing AXList at 7, got \(InlineBlockCoalescer.candidateBlockIndices(in: geckoMathInLi))"
     )
+
+    // Slack wraps its entire virtualized message list in `AXList.sr-only`; subsequent messages sharing that
+    // list container must still be `.read`, while inner `.sr-only` UI chrome remains `.skip`.
+    let slackApp = CapturedAppInfo(pid: 8, bundleIdentifier: "com.tinyspeck.slackmacgap", localizedName: "Slack")
+    let slackMsgOrigin = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["p-rich_text_section"]),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["c-message_kit__actions"]),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["c-virtual_list__item"]),
+        AXNodeDescriptor(role: "AXList", subrole: "AXContentList", domClasses: ["sr-only"]),
+        AXNodeDescriptor(role: "AXWebArea")
+    ]
+    let slackNextMsg = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["c-message_kit__actions"]),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["c-virtual_list__item"]),
+        AXNodeDescriptor(role: "AXList", subrole: "AXContentList", domClasses: ["sr-only"]),
+        AXNodeDescriptor(role: "AXWebArea")
+    ]
+    expect(
+        filter.evaluate(
+            text: "Following Slack message body.",
+            ancestors: slackNextMsg,
+            originAncestors: slackMsgOrigin,
+            appInfo: slackApp,
+            settings: .default
+        ) == .read,
+        "Subsequent Slack message inside shared AXList.sr-only must be .read"
+    )
+    let slackInnerHidden = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["sr-only"]),
+        AXNodeDescriptor(role: "AXList", subrole: "AXContentList", domClasses: ["sr-only"]),
+        AXNodeDescriptor(role: "AXWebArea")
+    ]
+    if case .skip = filter.evaluate(
+        text: "Screen reader label",
+        ancestors: slackInnerHidden,
+        originAncestors: slackMsgOrigin,
+        appInfo: slackApp,
+        settings: .default
+    ) {
+        expect(true, "Inner .sr-only element in Slack skipped")
+    } else {
+        expect(false, "Inner .sr-only chrome inside Slack must still be skipped")
+    }
+
+    // Origin-relative invariant: Obsidian (.cm-content) prose must NOT self-stop on CodeBlockStopRule,
+    // while entering a new `.language-python` fenced code block inside Obsidian MUST still stop.
+    let obsidianApp = CapturedAppInfo(pid: 9, bundleIdentifier: "md.obsidian", localizedName: "Obsidian")
+    let obsidianOrigin = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["cm-line"]),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["cm-content"]),
+        AXNodeDescriptor(role: "AXWebArea")
+    ]
+    let obsidianNextLine = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["cm-line"]),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["cm-content"]),
+        AXNodeDescriptor(role: "AXWebArea")
+    ]
+    expect(
+        filter.evaluate(
+            text: "Second Markdown paragraph in Obsidian.",
+            ancestors: obsidianNextLine,
+            originAncestors: obsidianOrigin,
+            appInfo: obsidianApp,
+            settings: .default
+        ) == .read,
+        "Obsidian prose inside inherited .cm-content must be .read"
+    )
+    let obsidianCodeLine = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["language-python"]),
+        AXNodeDescriptor(role: "AXGroup", domClasses: ["cm-content"]),
+        AXNodeDescriptor(role: "AXWebArea")
+    ]
+    expect(
+        filter.evaluate(
+            text: "import numpy as np",
+            ancestors: obsidianCodeLine,
+            originAncestors: obsidianOrigin,
+            appInfo: obsidianApp,
+            settings: .default
+        ) == .stop(.codeBlockEncountered),
+        "Entering a new .language-python block inside Obsidian must still stop"
+    )
+
+    // Origin-relative invariant: starting inside an AXLandmarkComplementary sidebar or AXTabGroup
+    // must keep reading inside that container while still skipping buttons inside it.
+    let sidebarApp = CapturedAppInfo(pid: 10, bundleIdentifier: "com.apple.Safari", localizedName: "Safari")
+    let sidebarOrigin = [
+        AXNodeDescriptor(role: "AXStaticText"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXLandmarkComplementary"),
+        AXNodeDescriptor(role: "AXTabGroup")
+    ]
+    expect(
+        filter.evaluate(
+            text: "Next paragraph in sidebar.",
+            ancestors: sidebarOrigin,
+            originAncestors: sidebarOrigin,
+            appInfo: sidebarApp,
+            settings: .default
+        ) == .read,
+        "Continuation inside inherited AXLandmarkComplementary/AXTabGroup must be .read"
+    )
+    let sidebarButton = [
+        AXNodeDescriptor(role: "AXButton"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXLandmarkComplementary"),
+        AXNodeDescriptor(role: "AXTabGroup")
+    ]
+    if case .skip = filter.evaluate(
+        text: "Close",
+        ancestors: sidebarButton,
+        originAncestors: sidebarOrigin,
+        appInfo: sidebarApp,
+        settings: .default
+    ) {
+        expect(true, "Button inside inherited sidebar still skipped")
+    } else {
+        expect(false, "AXButton inside inherited sidebar must still be skipped")
+    }
+}
+
+// MARK: - 7. Continuation Generation Race & Async Capture Cancellation
+
+final class SlowContinuationSession: DocumentSession {
+    let appInfo = CapturedAppInfo(pid: 99, bundleIdentifier: "com.apple.Safari", localizedName: "Safari")
+    let adapterName = "SlowCont"
+    let initialSentences: [SentenceUnit]
+    let selectionFingerprint: SelectionFingerprint?
+    private let delayMs: UInt32
+    private var nextChunks: [[String]]
+
+    init(initial: [String], chunks: [[String]], delayMs: UInt32, fpText: String) {
+        self.initialSentences = initial.map { SentenceUnit(displayText: $0) }
+        self.nextChunks = chunks
+        self.delayMs = delayMs
+        self.selectionFingerprint = SelectionFingerprint(appPID: 99, bundleIdentifier: "com.apple.Safari", rawText: fpText)
+    }
+
+    func fetchNextChunk(settings: ReaderSettings) -> NextChunkResult {
+        if delayMs > 0 { usleep(delayMs * 1000) }
+        guard !nextChunks.isEmpty else { return .stopped(.endOfDocument) }
+        let batch = nextChunks.removeFirst()
+        return .sentences(batch.map { SentenceUnit(displayText: $0, isContinued: true) })
+    }
+}
+
+final class SlowCaptureAdapter: DocumentAdapter {
+    let name = "SlowCapture"
+    let priority = 100
+    let delayMs: UInt32
+    let sessionProvider: () -> DocumentSession?
+
+    init(delayMs: UInt32, sessionProvider: @escaping () -> DocumentSession?) {
+        self.delayMs = delayMs
+        self.sessionProvider = sessionProvider
+    }
+
+    func canHandle(app: CapturedAppInfo) -> Bool { true }
+    func captureSelection(app: CapturedAppInfo, settings: ReaderSettings) -> DocumentSession? {
+        if delayMs > 0 { usleep(delayMs * 1000) }
+        return sessionProvider()
+    }
+}
+
+runSuite("Continuation Generation Race & Async Capture Cancellation") {
+    let doneSem = DispatchSemaphore(value: 0)
+    var sessionBContinuedText: String?
+    var stateAfterCancelledCapture: SessionState = .speaking
+
+    Task { @MainActor in
+        // 1. Async capture cancellation: pressing hotkey while capturing must cancel cleanly to .idle
+        let slowCapture = CaptureManager(adapters: [
+            SlowCaptureAdapter(delayMs: 120) {
+                MockFingerprintedSession(sentences: ["Should never play."], rawSelection: "Should never play.")
+            }
+        ])
+        let provider1 = MockSerialTTSProvider(delayMs: 20, audioDurationSeconds: 0.4)
+        let cancelEngine = ReadingEngine(settings: .default, captureManager: slowCapture, ttsProvider: provider1)
+        cancelEngine.toggleReadingFromHotkey() // enters .capturing asynchronously
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        cancelEngine.toggleReadingFromHotkey() // cancels .capturing -> .idle
+        try? await Task.sleep(nanoseconds: 160_000_000) // wait past slow capture completion
+        stateAfterCancelledCapture = cancelEngine.state
+        cancelEngine.stop()
+
+        // 2. Continuation generation race: Session A has a slow in-flight fetchNextChunk when Session B starts;
+        //    Session A's late completion must NOT reset Session B's continuation state or stop Session B.
+        let sessionA = SlowContinuationSession(
+            initial: ["Session A initial."],
+            chunks: [["Session A stale continuation."]],
+            delayMs: 140,
+            fpText: "Session A"
+        )
+        let sessionB = SlowContinuationSession(
+            initial: ["Session B initial."],
+            chunks: [["Session B valid continuation."]],
+            delayMs: 20,
+            fpText: "Session B"
+        )
+        var currentSession: DocumentSession = sessionA
+        let adapter = SlowCaptureAdapter(delayMs: 0) { currentSession }
+        let provider2 = MockSerialTTSProvider(delayMs: 20, audioDurationSeconds: 0.15)
+        let raceEngine = ReadingEngine(
+            settings: .default,
+            captureManager: CaptureManager(adapters: [adapter]),
+            ttsProvider: provider2
+        )
+        var seenTexts: [String] = []
+        raceEngine.addObserver { snap in
+            if let t = snap.sentence?.displayText, seenTexts.last != t {
+                seenTexts.append(t)
+            }
+        }
+
+        raceEngine.startCapturingAndReading() // starts Session A + slow fetchNextChunk
+        try? await Task.sleep(nanoseconds: 45_000_000)
+        currentSession = sessionB
+        raceEngine.startCapturingAndReading() // restarts immediately with Session B while A's fetch is in flight
+        try? await Task.sleep(nanoseconds: 900_000_000)
+        sessionBContinuedText = seenTexts.first(where: { $0 == "Session B valid continuation." })
+        raceEngine.stop()
+        doneSem.signal()
+    }
+
+    let deadline = Date().addingTimeInterval(5.0)
+    while doneSem.wait(timeout: .now()) == .timedOut && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+
+    expect(stateAfterCancelledCapture == .idle, "Cancelling during async .capturing must stay .idle even after capture completes, got \(stateAfterCancelledCapture)")
+    expect(sessionBContinuedText == "Session B valid continuation.", "Session B must cleanly play its continuation despite Session A's late in-flight fetch, got \(sessionBContinuedText ?? "nil")")
 }
 
 print("\nSummary: \(passed) passed, \(failed) failed")

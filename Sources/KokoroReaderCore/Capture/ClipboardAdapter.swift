@@ -102,7 +102,21 @@ public struct ClipboardAdapter: DocumentAdapter {
     // MARK: - Helpers
 
     private func postCommandC() {
-        let source = CGEventSource(stateID: .hidSystemState)
+        // The global hotkey is `Option+Esc`; wait briefly for the physical Option key to release
+        // so macOS never merges `.maskAlternate` into `Cmd+C` (producing Option+Cmd+C: Copy Style /
+        // Copy Pathname / DevTools in target apps).
+        let releaseDeadline = Date().addingTimeInterval(0.10)
+        while Date() < releaseDeadline {
+            let flags = CGEventSource.flagsState(.hidSystemState)
+            if !flags.contains(.maskAlternate) && !flags.contains(.maskControl) {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+
+        // Use `.privateState` so synthetic key events carry strictly `.maskCommand` without
+        // inheriting residual physical modifier flags from the HID session.
+        let source = CGEventSource(stateID: .privateState)
         // Virtual keycode 8 = 'c'
         guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 8, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 8, keyDown: false) else {

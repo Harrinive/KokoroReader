@@ -213,7 +213,9 @@ final class DualTrackHighlightCoordinator {
         // smoothly or auto-falls back to HUD if scrolled out of view.
         scrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.scrollWheel]) { [weak self] _ in
             Task { @MainActor in
-                guard let self = self, let snap = self.lastSnapshot, snap.state.isActive else { return }
+                guard let self = self,
+                      let snap = self.lastSnapshot,
+                      snap.state == .speaking || snap.state == .loading else { return }
                 let now = Date()
                 guard now.timeIntervalSince(self.lastScrollRequeryTime) >= 0.06 else { return }
                 self.lastScrollRequeryTime = now

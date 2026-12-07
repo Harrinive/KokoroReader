@@ -15,12 +15,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let settings = ReaderSettings.load()
-        let ttsProvider = KokoroFastAPIProvider(baseURL: settings.baseURL)
 
         engine = ReadingEngine(
             settings: settings,
-            captureManager: CaptureManager(),
-            ttsProvider: ttsProvider
+            captureManager: CaptureManager()
         )
 
         highlightCoordinator = DualTrackHighlightCoordinator(engine: engine)

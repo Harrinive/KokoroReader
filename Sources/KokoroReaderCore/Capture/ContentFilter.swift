@@ -99,16 +99,28 @@ public struct CodeBlockStopRule: ContentFilterRule {
         appInfo: CapturedAppInfo,
         settings: ReaderSettings
     ) -> ContentDecision? {
+        // Origin-relative invariant: if the user's starting selection already lived inside a
+        // code-styled editor wrapper (e.g. Obsidian's CodeMirror `.cm-content` or VS Code's
+        // `.monaco-editor` for Markdown prose), do not treat those inherited wrapper classes/roles
+        // as entering a new code block.
+        let originCodeRoles = Set(originAncestors.flatMap { [$0.role, $0.subrole] }.filter { Self.codeRoles.contains($0) })
+        let originClasses = Set(originAncestors.flatMap { $0.domClasses.map { $0.lowercased() } })
+        let originRoleDescs = Set(originAncestors.map { $0.roleDescription.lowercased() })
+
         let isCodeNode = ancestors.contains { node in
-            if Self.codeRoles.contains(node.role) || Self.codeRoles.contains(node.subrole) {
+            if (Self.codeRoles.contains(node.role) && !originCodeRoles.contains(node.role))
+                || (Self.codeRoles.contains(node.subrole) && !originCodeRoles.contains(node.subrole)) {
                 return true
             }
             let roleDesc = node.roleDescription.lowercased()
-            if roleDesc.contains("code block") || roleDesc == "codeblock" {
+            if (roleDesc.contains("code block") || roleDesc == "codeblock") && !originRoleDescs.contains(roleDesc) {
                 return true
             }
             for cls in node.domClasses {
                 let lower = cls.lowercased()
+                if originClasses.contains(lower) {
+                    continue
+                }
                 if lower.hasPrefix("language-") || lower.hasPrefix("lang-") {
                     return true
                 }
@@ -277,6 +289,14 @@ public struct UIChromeSkipRule: ContentFilterRule {
         "visually-hidden"
     ]
 
+    /// Container roles/subroles that can legitimately enclose readable content when the user
+    /// explicitly starts reading inside them (e.g. a side panel, tab panel, or Slack's `AXList.sr-only`).
+    private static let inheritableContainerRoles: Set<String> = [
+        "AXTabGroup",
+        "AXList",
+        "AXToolbar"
+    ]
+
     public init() {}
 
     public func evaluate(
@@ -286,14 +306,38 @@ public struct UIChromeSkipRule: ContentFilterRule {
         appInfo: CapturedAppInfo,
         settings: ReaderSettings
     ) -> ContentDecision? {
+        // Origin-relative invariant: if the user's starting selection is already inside a
+        // container role/landmark/hidden-classed wrapper (e.g., Slack's `AXList.sr-only`,
+        // a docs sidebar `AXLandmarkComplementary`, or an app `AXTabGroup`), do not skip
+        // subsequent paragraphs merely because they inherit that same enclosing wrapper.
+        let originRoles = Set(originAncestors.map(\.role))
+        let originSubroles = Set(originAncestors.map(\.subrole))
+        let originHiddenContainerRoles = Set(
+            originAncestors
+                .filter { node in
+                    node.domClasses.contains(where: { Self.hiddenClasses.contains($0.lowercased()) })
+                        && (node.role == "AXList" || node.role == "AXGroup" && !node.subrole.isEmpty && node.subrole != "AXUnknown")
+                }
+                .map(\.role)
+        )
+
         for node in ancestors {
             if Self.skipRoles.contains(node.role) {
+                if Self.inheritableContainerRoles.contains(node.role) && originRoles.contains(node.role) {
+                    continue
+                }
                 return .skip(reason: "UI chrome (\(node.role))")
             }
             if node.subrole == "AXLandmarkComplementary" || node.subrole == "AXLandmarkNavigation" {
+                if originSubroles.contains(node.subrole) {
+                    continue
+                }
                 return .skip(reason: "navigation/complementary chrome (\(node.subrole))")
             }
             if node.domClasses.contains(where: { Self.hiddenClasses.contains($0.lowercased()) }) {
+                if originHiddenContainerRoles.contains(node.role) {
+                    continue
+                }
                 return .skip(reason: "screen-reader-only chrome (.sr-only)")
             }
         }
@@ -324,9 +368,13 @@ public struct EmbeddedCalloutSkipRule: ContentFilterRule {
         appInfo: CapturedAppInfo,
         settings: ReaderSettings
     ) -> ContentDecision? {
+        let originClasses = Set(originAncestors.flatMap { $0.domClasses.map { $0.lowercased() } })
         for node in ancestors {
             for cls in node.domClasses {
                 let lower = cls.lowercased()
+                if originClasses.contains(lower) {
+                    continue
+                }
                 if Self.calloutClassTokens.contains(where: { lower.contains($0) }) {
                     return .skip(reason: "embedded callout (.\(cls))")
                 }

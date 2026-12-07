@@ -33,6 +33,9 @@ public struct SentenceSegmenter: Sendable {
         "apr.", "jun.", "jul.", "aug.", "sep.", "sept.", "oct.", "nov.", "dec."
     ]
 
+    private static let hyphenLineBreakRegex = try? NSRegularExpression(pattern: "([A-Za-z])-\\s*[\\r\\n]+\\s*([a-z])")
+    private static let gluedSentenceRegex = try? NSRegularExpression(pattern: "(?<=[a-z]{2}[.!?])(?=[A-Z][a-z])")
+
     public init(softMaxLength: Int = 200) {
         self.softMaxLength = softMaxLength
     }
@@ -46,7 +49,7 @@ public struct SentenceSegmenter: Sendable {
         s = s.replacingOccurrences(of: "\u{200B}", with: "")
         s = normalizeMathAlphanumerics(s)
         // Rejoin soft line-break hyphenation common in PDFs (e.g. "supercon-\nducting" -> "superconducting")
-        if let regex = try? NSRegularExpression(pattern: "([A-Za-z])-\\s*[\\r\\n]+\\s*([a-z])") {
+        if let regex = Self.hyphenLineBreakRegex {
             let full = NSRange(location: 0, length: (s as NSString).length)
             s = regex.stringByReplacingMatches(in: s, range: full, withTemplate: "$1$2")
         }
@@ -258,7 +261,7 @@ public struct SentenceSegmenter: Sendable {
     /// immediately followed by a Capitalized word with no whitespace. Skips domains/acronyms.
     private func splitGluedSentences(in text: String, range: Range<String.Index>) -> [Range<String.Index>] {
         let sub = String(text[range])
-        guard let regex = try? NSRegularExpression(pattern: "(?<=[a-z]{2}[.!?])(?=[A-Z][a-z])") else {
+        guard let regex = Self.gluedSentenceRegex else {
             return [range]
         }
         let nsSub = sub as NSString
