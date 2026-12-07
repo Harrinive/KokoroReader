@@ -159,6 +159,32 @@ public struct InputAreaStopRule: ContentFilterRule {
         "agy-overlay"
     ]
 
+    /// DOM element IDs marking chat composers/status footers in Gecko/XUL apps (where `AXDOMClassList` is absent).
+    private static let boundaryDOMIdentifiers: Set<String> = [
+        "llm-compose-area",
+        "llm-context-previews",
+        "llm-status",
+        "llm-permission-control"
+    ]
+
+    /// Scrollable chat-stream containers that continuation should not walk out of into surrounding app chrome.
+    private static let scopedContainerDOMIdentifiers: Set<String> = [
+        "llm-chat-box"
+    ]
+
+    /// Outer frame markers indicating an ancestor chain was not truncated inside deep MathML/DOM nesting.
+    private static let outerFrameDOMIdentifiers: Set<String> = [
+        "llm-main",
+        "zotero-view-item",
+        "main-window"
+    ]
+
+    private static let outerFrameRoles: Set<String> = [
+        "AXWebArea",
+        "AXWindow",
+        "AXApplication"
+    ]
+
     public init() {}
 
     public func evaluate(
@@ -171,8 +197,28 @@ public struct InputAreaStopRule: ContentFilterRule {
         // Do not stop if the user ORIGINALLY started reading inside a text area or that same boundary class
         let startedInEditable = originAncestors.contains { Self.inputRoles.contains($0.role) }
         let originClasses = Set(originAncestors.flatMap { $0.domClasses.map { $0.lowercased() } })
+        let originDOMIDs = Set(originAncestors.compactMap { $0.domIdentifier.isEmpty ? nil : $0.domIdentifier.lowercased() })
         let startedInFieldset = originAncestors.contains { $0.subrole == "AXFieldset" }
         let insideArticle = ancestors.contains { $0.subrole == "AXDocumentArticle" }
+
+        let activeScopedContainers = Self.scopedContainerDOMIdentifiers.intersection(originDOMIDs)
+        if !activeScopedContainers.isEmpty && !ancestors.isEmpty {
+            var sawScoped = false
+            var reachedOuterFrame = false
+            for node in ancestors {
+                let domID = node.domIdentifier.lowercased()
+                if activeScopedContainers.contains(domID) {
+                    sawScoped = true
+                    break
+                }
+                if Self.outerFrameRoles.contains(node.role) || Self.outerFrameDOMIdentifiers.contains(domID) {
+                    reachedOuterFrame = true
+                }
+            }
+            if !sawScoped && reachedOuterFrame {
+                return .stop(.containerBoundaryReached)
+            }
+        }
 
         for node in ancestors {
             if !startedInEditable && Self.inputRoles.contains(node.role) {
@@ -184,6 +230,10 @@ public struct InputAreaStopRule: ContentFilterRule {
                 return .stop(.containerBoundaryReached)
             }
             if node.subrole == "AXFieldset" && !startedInFieldset {
+                return .stop(.containerBoundaryReached)
+            }
+            let domID = node.domIdentifier.lowercased()
+            if !domID.isEmpty && Self.boundaryDOMIdentifiers.contains(domID) && !originDOMIDs.contains(domID) {
                 return .stop(.containerBoundaryReached)
             }
             for cls in node.domClasses {

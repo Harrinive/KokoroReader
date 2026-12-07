@@ -928,5 +928,176 @@ runSuite("ReadingEngine Hotkey Pause / Resume / Restart / Loading-Pause / Expira
     expect(stateAfterExpiration == .idle, "Paused session must auto-expire back to .idle, got \(stateAfterExpiration)")
 }
 
+// MARK: - 6. Gecko TextMarkerCapabilities & Zotero llm-for-zotero ContentFilter / Coalescing
+
+runSuite("Gecko Capabilities & llm-for-zotero Boundaries") {
+    // Empty parameterized attribute list falls back cleanly to standard WebKit/Chromium behavior
+    let emptyCaps = TextMarkerCapabilities(parameterizedAttributes: [])
+    expect(emptyCaps == .standard, "Empty param attrs should yield .standard")
+    expect(!emptyCaps.isGeckoStyle, ".standard must not be flagged as Gecko-style")
+
+    // Safari / Chromium advertise NextParagraphEnd + NextWordEnd
+    let chromiumCaps = TextMarkerCapabilities(parameterizedAttributes: [
+        "AXNextParagraphEndTextMarkerForTextMarker",
+        "AXParagraphTextMarkerRangeForTextMarker",
+        "AXNextWordEndTextMarkerForTextMarker",
+        "AXRightWordTextMarkerRangeForTextMarker",
+        "AXStringForTextMarkerRange",
+        "AXBoundsForTextMarkerRange"
+    ])
+    expect(!chromiumCaps.preferParagraphRange, "Chromium should keep AXNextParagraphEndTextMarkerForTextMarker")
+    expect(!chromiumCaps.preferRightWordRange, "Chromium should keep AXNextWordEndTextMarkerForTextMarker")
+    expect(!chromiumCaps.isGeckoStyle, "Chromium must not be flagged as Gecko-style")
+
+    // Gecko (Zotero, Firefox) omits NextParagraphEnd & NextWordEnd and exposes range-based attributes + index
+    let geckoCaps = TextMarkerCapabilities(parameterizedAttributes: [
+        "AXParagraphTextMarkerRangeForTextMarker",
+        "AXRightWordTextMarkerRangeForTextMarker",
+        "AXLeftWordTextMarkerRangeForTextMarker",
+        "AXNextTextMarkerForTextMarker",
+        "AXPreviousTextMarkerForTextMarker",
+        "AXIndexForTextMarker",
+        "AXTextMarkerRangeForUnorderedTextMarkers",
+        "AXStringForTextMarkerRange",
+        "AXBoundsForTextMarkerRange",
+        "AXUIElementForTextMarker"
+    ])
+    expect(geckoCaps.preferParagraphRange, "Gecko must prefer AXParagraphTextMarkerRangeForTextMarker")
+    expect(geckoCaps.preferRightWordRange, "Gecko must prefer AXRightWordTextMarkerRangeForTextMarker")
+    expect(geckoCaps.supportsIndexForMarker, "Gecko should detect AXIndexForTextMarker")
+    expect(geckoCaps.supportsUnorderedRange, "Gecko should detect AXTextMarkerRangeForUnorderedTextMarkers")
+    expect(geckoCaps.isGeckoStyle, "Gecko must be flagged as Gecko-style")
+
+    // Zotero #main-window exposes only AXReplaceRangeWithText (must not be mistaken for full bounds/string target)
+    let mainWinCaps = TextMarkerCapabilities(parameterizedAttributes: ["AXReplaceRangeWithText"])
+    expect(!mainWinCaps.supportsStringForRange && !mainWinCaps.supportsBoundsForRange, "Zotero #main-window lacks string/bounds support")
+
+    // InputAreaStopRule scoping for llm-for-zotero (where Gecko leaves AXDOMClassList empty)
+    let filter = ContentFilter()
+    let zoteroApp = CapturedAppInfo(pid: 7, bundleIdentifier: "org.zotero.zotero", localizedName: "Zotero")
+    let chatOrigin = [
+        AXNodeDescriptor(role: "AXStaticText", subrole: "AXUnknown"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXUnknown"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXApplicationGroup", domIdentifier: "llm-chat-box"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXApplicationGroup", domIdentifier: "llm-chat-shell"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXApplicationGroup", domIdentifier: "llm-main"),
+        AXNodeDescriptor(role: "AXWindow", subrole: "AXStandardWindow")
+    ]
+
+    expect(
+        filter.evaluate(
+            text: "What you actually remember six months later are community nicknames.",
+            ancestors: chatOrigin,
+            originAncestors: chatOrigin,
+            appInfo: zoteroApp,
+            settings: .default
+        ) == .read,
+        "Following paragraph inside #llm-chat-box must be .read"
+    )
+
+    // Deeply nested MathML truncated before reaching #llm-chat-box / outer frame must NOT falsely stop
+    let truncatedMathAncestors = [
+        AXNodeDescriptor(role: "AXStaticText", subrole: "AXUnknown"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXMathIdentifier"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXMathRow"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXDocumentMath")
+    ]
+    expect(
+        filter.evaluate(
+            text: "ZZ",
+            ancestors: truncatedMathAncestors,
+            originAncestors: chatOrigin,
+            appInfo: zoteroApp,
+            settings: .default
+        ) == .read,
+        "Truncated ancestor chain inside deep MathML must not trigger out-of-container stop"
+    )
+
+    // Stepping outside #llm-chat-box into #llm-status / #llm-compose-area / Zotero #info-box must stop cleanly
+    let statusAncestors = [
+        AXNodeDescriptor(role: "AXStaticText", subrole: "AXUnknown"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXApplicationGroup", domIdentifier: "llm-status"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXApplicationGroup", domIdentifier: "llm-main")
+    ]
+    expect(
+        filter.evaluate(
+            text: "No active paper context. Type / to add papers.",
+            ancestors: statusAncestors,
+            originAncestors: chatOrigin,
+            appInfo: zoteroApp,
+            settings: .default
+        ) == .stop(.containerBoundaryReached),
+        "Leaving #llm-chat-box into #llm-status must stop cleanly"
+    )
+
+    let infoBoxAncestors = [
+        AXNodeDescriptor(role: "AXStaticText", subrole: "AXUnknown"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXApplicationGroup", domIdentifier: "info-box"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXApplicationGroup", domIdentifier: "zotero-view-item")
+    ]
+    expect(
+        filter.evaluate(
+            text: "Citation Key",
+            ancestors: infoBoxAncestors,
+            originAncestors: chatOrigin,
+            appInfo: zoteroApp,
+            settings: .default
+        ) == .stop(.containerBoundaryReached),
+        "Leaving #llm-chat-box into Zotero #info-box must stop cleanly"
+    )
+
+    let jumpNavAncestors = [
+        AXNodeDescriptor(role: "AXButton", subrole: "AXUnknown", title: "Jump to query 1"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXLandmarkNavigation"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXApplicationGroup", domIdentifier: "llm-chat-shell"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXApplicationGroup", domIdentifier: "llm-main")
+    ]
+    expect(
+        filter.evaluate(
+            text: "\u{FFFC}\u{FFFC}",
+            ancestors: jumpNavAncestors,
+            originAncestors: chatOrigin,
+            appInfo: zoteroApp,
+            settings: .default
+        ) == .stop(.containerBoundaryReached),
+        "Leaving #llm-chat-box into #llm-chat-shell jump nav must stop cleanly"
+    )
+
+    // Starting directly inside #llm-status must NOT self-stop
+    expect(
+        filter.evaluate(
+            text: "No active paper context.",
+            ancestors: statusAncestors,
+            originAncestors: statusAncestors,
+            appInfo: zoteroApp,
+            settings: .default
+        ) == .read,
+        "Selection originating inside #llm-status should remain readable"
+    )
+
+    // Inline math inside a Gecko list item (AXUnknown subroles, no AXDOMClassList) includes <li> through bare KaTeX wrappers
+    let geckoLi = AXNodeDescriptor(role: "AXGroup", subrole: "AXUnknown")
+    let geckoKatexSpan = AXNodeDescriptor(role: "AXGroup", subrole: "AXUnknown")
+    let geckoList = AXNodeDescriptor(role: "AXList", subrole: "AXContentList")
+    let geckoMathInLi = [
+        AXNodeDescriptor(role: "AXStaticText", subrole: "AXUnknown"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXMathOperator"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXMathRow"),
+        AXNodeDescriptor(role: "AXGroup", subrole: "AXDocumentMath"),
+        geckoKatexSpan, // <span class="katex-mathml"> (no AXDOMClassList in Gecko)
+        geckoKatexSpan, // <span class="katex">
+        geckoLi,        // <li>
+        geckoList
+    ]
+    expect(
+        InlineBlockCoalescer.enclosingBlockIndex(in: geckoMathInLi) == 4,
+        "Primary enclosing block stops at first bare AXGroup above AXDocumentMath"
+    )
+    expect(
+        InlineBlockCoalescer.candidateBlockIndices(in: geckoMathInLi) == [4, 5, 6],
+        "Gecko inline math candidateBlockIndices should reach <li> at index 6 without crossing AXList at 7, got \(InlineBlockCoalescer.candidateBlockIndices(in: geckoMathInLi))"
+    )
+}
+
 print("\nSummary: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)

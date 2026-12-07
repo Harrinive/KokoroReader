@@ -113,6 +113,17 @@ public enum AXHelpers {
         copyAttr(element, attr) as? [String]
     }
 
+    public static func intParamAttr(_ element: AXUIElement, _ attr: String, param: CFTypeRef) -> Int? {
+        (copyParamAttr(element, attr, param: param) as? NSNumber)?.intValue
+    }
+
+    public static func parameterizedAttributeNames(for element: AXUIElement) -> Set<String> {
+        var names: CFArray?
+        let err = AXUIElementCopyParameterizedAttributeNames(element, &names)
+        guard err == .success, let list = names as? [String] else { return [] }
+        return Set(list)
+    }
+
     public static func elementAttr(_ element: AXUIElement, _ attr: String) -> AXUIElement? {
         asElement(copyAttr(element, attr))
     }
@@ -204,6 +215,44 @@ public enum AXHelpers {
 
             if depth < maxDepth {
                 for child in elementsAttr(el, kAXChildrenAttribute).prefix(40) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return results
+    }
+
+    /// Breadth-first search for non-`AXWebArea` containers that expose full `AXTextMarker` APIs
+    /// (selection range + string + bounds), e.g., Gecko/XUL panels like `llm-for-zotero` inside Zotero
+    /// where `#main-window` exposes `AXSelectedTextMarkerRange` without parameterized text-marker methods
+    /// while direct descendant groups (`#zotero-view-item`, `#llm-main`, `#llm-chat-box`) support all of them.
+    public static func findMarkerContainers(in root: AXUIElement, maxDepth: Int = 6, maxNodes: Int = 80) -> [AXUIElement] {
+        var results: [AXUIElement] = []
+        var queue: [(AXUIElement, Int)] = [(root, 0)]
+        var head = 0
+        var visited = 0
+
+        while head < queue.count && visited < maxNodes {
+            let (el, depth) = queue[head]
+            head += 1
+            visited += 1
+
+            let role = stringAttr(el, kAXRoleAttribute) ?? ""
+            if role == "AXWebArea" {
+                continue
+            }
+
+            if depth > 0, copyAttr(el, "AXSelectedTextMarkerRange") != nil {
+                let paramNames = parameterizedAttributeNames(for: el)
+                if paramNames.contains("AXStringForTextMarkerRange")
+                    && paramNames.contains("AXBoundsForTextMarkerRange") {
+                    results.append(el)
+                    continue
+                }
+            }
+
+            if depth < maxDepth {
+                for child in elementsAttr(el, kAXChildrenAttribute).prefix(25) {
                     queue.append((child, depth + 1))
                 }
             }
