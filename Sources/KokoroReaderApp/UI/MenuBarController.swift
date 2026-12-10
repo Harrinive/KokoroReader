@@ -257,18 +257,23 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         titleLabel.font = NSFont.menuFont(ofSize: 13)
         titleLabel.textColor = .labelColor
 
+        let shortcutHintLabel = NSTextField(labelWithString: "⌥-  ⌥=  ⌥0")
+        shortcutHintLabel.translatesAutoresizingMaskIntoConstraints = false
+        shortcutHintLabel.font = NSFont.systemFont(ofSize: 11)
+        shortcutHintLabel.textColor = .tertiaryLabelColor
+
         let valueBtn = NSButton(title: formatSpeed(currentSpeed), target: self, action: #selector(resetSpeedToNormal))
         valueBtn.translatesAutoresizingMaskIntoConstraints = false
         valueBtn.isBordered = false
         valueBtn.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
         valueBtn.contentTintColor = .secondaryLabelColor
-        valueBtn.toolTip = "Click to reset to 1.0x"
+        valueBtn.toolTip = "Click or press ⌥0 while reading to reset to 1.0x"
         self.speedValueButton = valueBtn
 
         let slider = NSSlider(
-            value: min(2.25, max(0.75, currentSpeed)),
-            minValue: 0.75,
-            maxValue: 2.25,
+            value: min(ReaderSettings.maxSpeed, max(ReaderSettings.minSpeed, currentSpeed)),
+            minValue: ReaderSettings.minSpeed,
+            maxValue: ReaderSettings.maxSpeed,
             target: self,
             action: #selector(speedSliderChanged(_:))
         )
@@ -277,9 +282,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         slider.numberOfTickMarks = 7 // 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25
         slider.allowsTickMarkValuesOnly = false
         slider.controlSize = .small
+        slider.toolTip = "Reading speed (0.75x – 2.25x). While reading: ⌥- slower, ⌥= faster, ⌥0 reset"
         self.speedSlider = slider
 
         container.addSubview(titleLabel)
+        container.addSubview(shortcutHintLabel)
         container.addSubview(valueBtn)
         container.addSubview(slider)
 
@@ -289,8 +296,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             titleLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 25),
             titleLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 5),
 
+            shortcutHintLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 8),
+            shortcutHintLabel.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+
             valueBtn.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
             valueBtn.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            shortcutHintLabel.trailingAnchor.constraint(lessThanOrEqualTo: valueBtn.leadingAnchor, constant: -8),
 
             slider.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 25),
             slider.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
@@ -313,9 +324,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func resetSpeedToNormal() {
-        speedSlider?.doubleValue = 1.0
-        speedValueButton?.title = formatSpeed(1.0)
-        engine?.updateSettings { $0.speed = 1.0 }
+        let normal = ReaderSettings.defaultSpeed
+        speedSlider?.doubleValue = normal
+        speedValueButton?.title = formatSpeed(normal)
+        engine?.updateSettings { $0.speed = normal }
     }
 
     @objc private func toggleAutoContinue() {

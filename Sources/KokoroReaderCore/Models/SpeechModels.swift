@@ -135,6 +135,16 @@ public enum HighlightMode: String, Codable, CaseIterable, Sendable {
 }
 
 public struct ReaderSettings: Codable, Equatable, Sendable {
+    public static let minSpeed: Double = 0.75
+    public static let maxSpeed: Double = 2.25
+    public static let defaultSpeed: Double = 1.0
+    public static let speedStep: Double = 0.10
+
+    public static func clampedSpeed(_ value: Double) -> Double {
+        let clamped = min(maxSpeed, max(minSpeed, value))
+        return (clamped * 100.0).rounded() / 100.0
+    }
+
     public var baseURL: String
     public var voice: String
     public var speed: Double
@@ -146,7 +156,7 @@ public struct ReaderSettings: Codable, Equatable, Sendable {
     public static let `default` = ReaderSettings(
         baseURL: "http://127.0.0.1:8880",
         voice: "af_heart",
-        speed: 1.0,
+        speed: defaultSpeed,
         autoContinue: true,
         stopOnCodeBlock: true,
         highlightMode: .overlayWithHUDFallback,

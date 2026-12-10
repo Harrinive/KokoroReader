@@ -3,9 +3,9 @@ import ApplicationServices
 
 /// One AX paragraph fragment captured during inline coalescing, retaining its marker range
 /// and its starting UTF-16 offset inside the combined block text.
-struct InlineBlockFragment: @unchecked Sendable {
-    let startMarker: AXTextMarker
-    let endMarker: AXTextMarker
+struct InlineBlockFragment<Marker: Equatable & Sendable>: Sendable {
+    let startMarker: Marker
+    let endMarker: Marker
     let rawText: String
     let utf16Offset: Int
     let isMath: Bool
@@ -105,6 +105,181 @@ public enum InlineBlockCoalescer {
     private static let attachingLeadingPunct = CharacterSet(charactersIn: ".,;:!?)]}’'")
     private static let openingTrailingPunct = CharacterSet(charactersIn: "([{‘")
     private static let spaceOrORC = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FFFC}\u{200B}"))
+    private static let horizontalWhitespace = CharacterSet(charactersIn: " \t\u{00A0}\u{2009}\u{200A}\u{202F}")
+    private static let mathDistinctiveChars = CharacterSet(charactersIn: "=+-−×÷±<>≤≥≠≈≡∼∝→←↔↦∈∉⊂⊆∪∩⋅·∘⊗⊕⊤⊥†∞∂∇∑∏∫()[]{}^_/|∣%0123456789")
+
+    /// Normalize a math expression for comparing a MathML copy (`AXDocumentMath`) against an
+    /// adjacent visual HTML copy (`.katex-html`) in WebKit. Strips whitespace, zero-width spaces,
+    /// invisible math operators (`U+2061...U+2064`), and folds math alphanumerics and minus signs.
+    public static func normalizeMathForComparison(_ text: String) -> String {
+        var out = String()
+        out.reserveCapacity(text.utf8.count)
+        for scalar in text.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) { continue }
+            let v = scalar.value
+            if v == 0x200B || v == 0x200C || v == 0x200D || v == 0xFEFF || v == 0xFFFC
+                || (v >= 0x2061 && v <= 0x2064) {
+                continue
+            }
+            if v == 0x2212 {
+                out.append("-")
+            } else if v == 0x2223 {
+                out.append("|")
+            } else if (v >= 0x1D400 && v <= 0x1D7FF) || v == 0x210E {
+                out.append(String(scalar).precomposedStringWithCompatibilityMapping)
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
+    /// True iff `followingText` begins with a WebKit visual-HTML duplicate (`.katex-html`) of
+    /// the preceding `AXDocumentMath` (`mathMLText`). Safely returns `false` for pure native MathML
+    /// followed by prose (e.g. `<math><mi>a</mi></math> and b`) where no visual duplicate exists.
+    public static func isDuplicateVisualMathPrefix(mathMLText: String, followingText: String) -> Bool {
+        // Strip leading line breaks (display math `.katex-html` starts with `\n`), then reject
+        // horizontal leading whitespace (prose after pure MathML like `" and b"` starts with `" "`).
+        var bodyStart = followingText.startIndex
+        while bodyStart < followingText.endIndex
+            && (followingText[bodyStart] == "\n" || followingText[bodyStart] == "\r") {
+            bodyStart = followingText.index(after: bodyStart)
+        }
+        guard bodyStart < followingText.endIndex else { return false }
+        if let firstScalar = followingText[bodyStart].unicodeScalars.first,
+           horizontalWhitespace.contains(firstScalar) {
+            return false
+        }
+
+        let normMath = normalizeMathForComparison(mathMLText)
+        guard !normMath.isEmpty else { return false }
+        let body = String(followingText[bodyStart...])
+        let normAfter = normalizeMathForComparison(body)
+        guard normAfter.count >= normMath.count else { return false }
+
+        if normAfter.hasPrefix(normMath) {
+            // For single-alphanumeric math (e.g. `a` or `Y`), require a non-alphanumeric boundary
+            // right after the matched char in `body` so pure MathML `<a>` + `"and"` never false-matches.
+            if normMath.count == 1,
+               let sole = normMath.unicodeScalars.first,
+               CharacterSet.alphanumerics.contains(sole) {
+                var idx = body.startIndex
+                // Skip any leading ignorable scalars (unlikely after checks above) and consume the 1 matched char
+                while idx < body.endIndex {
+                    let next = body.index(after: idx)
+                    if !normalizeMathForComparison(String(body[idx..<next])).isEmpty {
+                        idx = next
+                        break
+                    }
+                    idx = next
+                }
+                if idx < body.endIndex,
+                   let afterScalar = body[idx].unicodeScalars.first,
+                   CharacterSet.alphanumerics.contains(afterScalar) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        // KaTeX `.mfrac` / `.msubsup` CSS vlist tables can reorder denominator before numerator
+        // (e.g. MathML `w_e = ln(1-p_e / p_e)` vs HTML `w_e = ln(p_e 1-p_e)`). Match by character
+        // multiset when >= 3 chars and clearly math/vlist content.
+        if normMath.count >= 3 {
+            let afterPrefix = String(normAfter.prefix(normMath.count))
+            if normMath.sorted() == afterPrefix.sorted() {
+                let hasVlistLayout = body.contains("\n") || body.contains("\t") || body.contains("\u{200B}")
+                let hasMathSymbol = normMath.unicodeScalars.contains { mathDistinctiveChars.contains($0) }
+                if hasVlistLayout || hasMathSymbol {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Deduplicate WebKit/Safari/OpenResearch KaTeX copy-paste text where `.katex-mathml` tokens
+    /// appear one-per-line immediately before the `.katex-html` copy (e.g. `(\nO\n(\nn\n2\n)\nO(n \n2\n )`).
+    /// Used by non-AX fallbacks like `ClipboardAdapter`.
+    public static func deduplicateCopiedKaTeXMath(_ text: String) -> String {
+        guard text.contains("\n") else { return text }
+        let normalizedNewlines = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalizedNewlines.components(separatedBy: "\n")
+        guard lines.count >= 3 else { return text }
+
+        func isShortSingleTokenLine(_ line: String) -> Bool {
+            let trimmed = line.trimmingCharacters(in: spaceOrORC)
+            guard !trimmed.isEmpty, trimmed.count <= 12 else { return false }
+            return !trimmed.unicodeScalars.contains { CharacterSet.whitespaces.contains($0) }
+        }
+
+        var outputLines: [String] = []
+        outputLines.reserveCapacity(lines.count)
+        var i = 0
+        var didDeduplicate = false
+
+        while i < lines.count {
+            if isShortSingleTokenLine(lines[i]) {
+                let maxK = min(lines.count - 1, i + 64)
+                var matchedEnd: Int? = nil
+                var k = i + 1
+                while k <= maxK {
+                    let tokenCount = k - i
+                    let mathCandidate = lines[i..<k].joined(separator: "\n")
+                    let followWindow = max(24, tokenCount * 3)
+                    let followEnd = min(lines.count, k + followWindow)
+                    let followingCandidate = lines[k..<followEnd].joined(separator: "\n")
+
+                    let allowSingleLine: Bool
+                    if tokenCount == 1 {
+                        let tok = lines[i].trimmingCharacters(in: spaceOrORC)
+                        let prevLine = outputLines.last?.trimmingCharacters(in: .whitespaces) ?? ""
+                        let prevHasTerminal = prevLine.last.map { ".!?".contains($0) } ?? false
+                        allowSingleLine = tok.count == 1 && !prevHasTerminal
+                    } else {
+                        allowSingleLine = true
+                    }
+
+                    if allowSingleLine && isDuplicateVisualMathPrefix(
+                        mathMLText: mathCandidate,
+                        followingText: followingCandidate
+                    ) {
+                        matchedEnd = k
+                        break
+                    }
+
+                    if k < lines.count && !isShortSingleTokenLine(lines[k]) {
+                        break
+                    }
+                    k += 1
+                }
+
+                if let skipTo = matchedEnd {
+                    didDeduplicate = true
+                    // Rejoin the following visual `.katex-html` line seamlessly onto the preceding
+                    // inline prose line (if it didn't end a paragraph) so `(\nO\n(\nn\n2\n)\nO(n `
+                    // becomes `(O(n `.
+                    if let prev = outputLines.last,
+                       !prev.trimmingCharacters(in: .whitespaces).isEmpty,
+                       !endsWithSentenceTerminal(prev) {
+                        let needsSep = prev.last.map { !$0.isWhitespace && !"([{'\"".contains($0) } ?? false
+                        outputLines[outputLines.count - 1] = prev + (needsSep ? " " : "") + lines[skipTo]
+                        i = skipTo + 1
+                    } else {
+                        i = skipTo
+                    }
+                    continue
+                }
+            }
+
+            outputLines.append(lines[i])
+            i += 1
+        }
+
+        return didDeduplicate ? outputLines.joined(separator: "\n") : text
+    }
 
     public static func isDisplayMathNode(_ node: AXNodeDescriptor) -> Bool {
         let classes = node.domClasses.map { $0.lowercased() }
@@ -351,14 +526,13 @@ public enum InlineBlockCoalescer {
     /// e.g. a `<p>` split at inline `<code>`, `<strong>`, or KaTeX/MathML `<mi>`/`<mo>` nodes).
     /// Leaves `endMarker` immediately before any differing block or `.stop` node so the caller
     /// handles the next block cleanly without dropping or duplicating text.
-    static func coalesceFollowingInlineFragments(
-        target: AXUIElement,
-        capabilities: TextMarkerCapabilities = .standard,
-        initialStart: AXTextMarker,
-        initialEnd: AXTextMarker,
+    static func coalesceFollowingInlineFragments<B: TextMarkerBackend>(
+        backend: B,
+        initialStart: B.Marker,
+        initialEnd: B.Marker,
         initialText: String,
         initialIsMath: Bool,
-        originBlock: AXUIElement?,
+        originBlock: B.Element?,
         originAncestors: [AXNodeDescriptor],
         appInfo: CapturedAppInfo,
         settings: ReaderSettings,
@@ -368,9 +542,9 @@ public enum InlineBlockCoalescer {
         maxUTF16: Int,
         softFastStartUTF16: Int?,
         onConsumeRaw: ((String) -> Void)?
-    ) -> (fragments: [InlineBlockFragment], combinedText: String, endMarker: AXTextMarker, lastRawText: String) {
+    ) -> (fragments: [InlineBlockFragment<B.Marker>], combinedText: String, endMarker: B.Marker, lastRawText: String) {
         let singleResult = (
-            [InlineBlockFragment(
+            [InlineBlockFragment<B.Marker>(
                 startMarker: initialStart,
                 endMarker: initialEnd,
                 rawText: initialText,
@@ -388,7 +562,7 @@ public enum InlineBlockCoalescer {
         }
 
         let skipChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FFFC}\u{200B}"))
-        var rawEntries: [(start: AXTextMarker, end: AXTextMarker, piece: Piece)] = [
+        var rawEntries: [(start: B.Marker, end: B.Marker, piece: Piece)] = [
             (initialStart, initialEnd, Piece(text: initialText, isMath: initialIsMath, hadGapWhitespace: false))
         ]
         var curEnd = initialEnd
@@ -396,41 +570,51 @@ public enum InlineBlockCoalescer {
         var lastConsumedRawText = initialText
         var lastIsMath = initialIsMath
         var pendingGapWhitespace = false
+        var justSkippedDuplicateMath = false
+        var checkedNonDuplicateMathEl: B.Element? = nil
+        var skippedDuplicateMathCount = 0
         var approxUTF16 = (initialText as NSString).length
-        let maxIterations = maxFragments + mathGraceFragments + 16
+        let maxIterations = maxFragments + mathGraceFragments + 24
 
         for _ in 0..<maxIterations {
-            let step = TextMarkerOps.tryStepNextParagraph(from: curEnd, on: target, capabilities: capabilities)
-            guard let candEnd = step.nextMarker, !CFEqual(candEnd, curEnd) else { break }
+            let step = TextMarkerOps.tryStepNextParagraph(from: curEnd, on: backend)
+            guard let candEnd = step.nextMarker, candEnd != curEnd else { break }
 
             var stepHadGapWhitespace = false
-            if !CFEqual(curEnd, step.stepBase) {
-                let gapRange = AXTextMarkerRangeCreate(kCFAllocatorDefault, curEnd, step.stepBase)
-                if let gapStr = AXHelpers.copyParamAttr(target, "AXStringForTextMarkerRange", param: gapRange) as? String {
-                    if gapStr.contains("\n") || gapStr.contains("\r") { break }
+            if curEnd != step.stepBase {
+                if let gapStr = backend.string(from: curEnd, to: step.stepBase) {
+                    if !justSkippedDuplicateMath && (gapStr.contains("\n") || gapStr.contains("\r")) { break }
                     if gapStr.unicodeScalars.contains(where: { CharacterSet.whitespaces.contains($0) }) {
                         stepHadGapWhitespace = true
                     }
                 }
             }
+            let wasAfterDuplicateMath = justSkippedDuplicateMath
+            justSkippedDuplicateMath = false
 
-            let candRange = AXTextMarkerRangeCreate(kCFAllocatorDefault, step.stepBase, candEnd)
-            let candText = (AXHelpers.copyParamAttr(target, "AXStringForTextMarkerRange", param: candRange) as? String) ?? ""
-            if startsWithParagraphBreak(candText) { break }
+            let rawCandText = backend.string(from: step.stepBase, to: candEnd) ?? ""
+            let candStartsWithBreak = startsWithParagraphBreak(rawCandText)
 
-            let probe = TextMarkerOps.probeMarker(in: target, stepBase: step.stepBase, stepEnd: candEnd, capabilities: capabilities)
-            let chain: [(element: AXUIElement, descriptor: AXNodeDescriptor)]
-            if let node = AXHelpers.asElement(
-                AXHelpers.copyParamAttr(target, "AXUIElementForTextMarker", param: probe)
-            ) {
-                chain = AXHelpers.ancestorChain(for: node, maxDepth: 32)
+            let probe = TextMarkerOps.probeMarker(in: backend, stepBase: step.stepBase, stepEnd: candEnd)
+            let chain: [(element: B.Element, descriptor: AXNodeDescriptor)]
+            if let node = backend.element(for: probe) {
+                chain = backend.ancestorChain(for: node, maxDepth: 32)
             } else {
                 chain = []
             }
             let descriptors = chain.map(\.descriptor)
 
+            // In WebKit (OpenResearch, Safari, WKWebView), every leaf inside `AXDocumentMath`
+            // begins with `\n` (`"\nO"`, `"\n("`, `"\nn"`, `"\n2"`, `"\n)"`). Only allow crossing
+            // a leading `\n` when the candidate is an inline math node sharing `originBlock`.
+            let isCandInlineMath = descriptors.contains(where: isInlineMathNode)
+                && !descriptors.contains(where: isDisplayMathNode)
+            if candStartsWithBreak && !isCandInlineMath {
+                break
+            }
+
             let decision = contentFilter.evaluate(
-                text: candText,
+                text: rawCandText,
                 ancestors: descriptors,
                 originAncestors: originAncestors,
                 appInfo: appInfo,
@@ -441,8 +625,51 @@ public enum InlineBlockCoalescer {
             }
 
             let candBlockIndices = candidateBlockIndices(in: descriptors)
-            guard candBlockIndices.contains(where: { CFEqual(chain[$0].element, originBlock) }) else {
+            let sharesOriginBlock: Bool = {
+                if candBlockIndices.contains(where: { chain[$0].element == originBlock }) {
+                    return true
+                }
+                // Inline UI chrome (e.g. an inline `AXButton.file-chip` or `.sr-only` badge inside
+                // a `<p>` or `<li>`) sits inside `originBlock` even though `enclosingBlockIndex`
+                // stops at `AXButton`. Allow skipping it without fragmenting the surrounding sentence.
+                if case .skip(let reason) = decision, reason != EmptyOrNoiseSkipRule.skipReason {
+                    for entry in chain {
+                        if entry.element == originBlock { return true }
+                        if isHardContainerBoundary(entry.descriptor) { break }
+                    }
+                }
+                return false
+            }()
+            guard sharesOriginBlock else {
                 break
+            }
+
+            // If this inline `AXDocumentMath` is a WebKit KaTeX duplicate whose visual `.katex-html`
+            // copy appears immediately after it, jump cleanly past the entire `<math>` element in
+            // one step so the visual copy coalesces seamlessly into the enclosing prose block.
+            if isCandInlineMath {
+                let (skipRes, updatedChecked) = TextMarkerOps.skipDuplicateWebKitMathMLIfPresent(
+                    in: chain,
+                    backend: backend,
+                    currentStepEnd: candEnd,
+                    skipIfElementEquals: checkedNonDuplicateMathEl
+                )
+                checkedNonDuplicateMathEl = updatedChecked
+                if let skip = skipRes {
+                    curEnd = skip.mathEndMarker
+                    justSkippedDuplicateMath = true
+                    skippedDuplicateMathCount += 1
+                    continue
+                }
+            }
+
+            // For non-duplicate inline MathML tokens with a WebKit leading `\n` (e.g. pure MathML),
+            // strip the synthetic leading line break so SentenceSegmenter keeps the formula inline.
+            let candText: String
+            if candStartsWithBreak && isCandInlineMath {
+                candText = String(rawCandText.drop(while: { $0 == "\n" || $0 == "\r" }))
+            } else {
+                candText = rawCandText
             }
 
             switch decision {
@@ -456,7 +683,7 @@ public enum InlineBlockCoalescer {
                     if candText.unicodeScalars.contains(where: { CharacterSet.whitespaces.contains($0) }) {
                         pendingGapWhitespace = true
                     }
-                    if endsWithParagraphBreak(candText) {
+                    if endsWithParagraphBreak(rawCandText) {
                         return finalizeCoalesced(rawEntries, endMarker: curEnd, lastRawText: lastConsumedRawText)
                     }
                     continue
@@ -467,7 +694,7 @@ public enum InlineBlockCoalescer {
             case .skip:
                 // Inline UI chrome (e.g. AXButton / .sr-only) inside the same block: skip text and advance.
                 curEnd = candEnd
-                if endsWithParagraphBreak(candText) {
+                if endsWithParagraphBreak(rawCandText) {
                     return finalizeCoalesced(rawEntries, endMarker: curEnd, lastRawText: lastConsumedRawText)
                 }
                 continue
@@ -480,6 +707,7 @@ public enum InlineBlockCoalescer {
 
             if let softLimit = softFastStartUTF16,
                approxUTF16 >= softLimit,
+               !wasAfterDuplicateMath,
                isCleanFastStartBoundary(
                    prevText: lastAppendedText,
                    prevIsMath: lastIsMath,
@@ -490,7 +718,7 @@ public enum InlineBlockCoalescer {
             }
 
             if rawEntries.count >= maxFragments || approxUTF16 >= maxUTF16 {
-                let finishingMathRun = lastIsMath && candIsMath
+                let finishingMathRun = (lastIsMath && candIsMath || wasAfterDuplicateMath)
                     && rawEntries.count < (maxFragments + mathGraceFragments)
                     && approxUTF16 < (maxUTF16 + 200)
                 if !finishingMathRun {
@@ -512,24 +740,24 @@ public enum InlineBlockCoalescer {
             approxUTF16 += (candText as NSString).length + (hadGap || candIsMath ? 1 : 0)
             onConsumeRaw?(candText)
 
-            if endsWithParagraphBreak(candText) {
+            if endsWithParagraphBreak(rawCandText) {
                 break
             }
         }
 
-        if rawEntries.count == 1 {
+        if rawEntries.count == 1 && skippedDuplicateMathCount == 0 {
             return (singleResult.0, singleResult.1, curEnd, lastConsumedRawText)
         }
         return finalizeCoalesced(rawEntries, endMarker: curEnd, lastRawText: lastConsumedRawText)
     }
 
-    private static func finalizeCoalesced(
-        _ rawEntries: [(start: AXTextMarker, end: AXTextMarker, piece: Piece)],
-        endMarker: AXTextMarker,
+    private static func finalizeCoalesced<Marker: Equatable & Sendable>(
+        _ rawEntries: [(start: Marker, end: Marker, piece: Piece)],
+        endMarker: Marker,
         lastRawText: String
-    ) -> (fragments: [InlineBlockFragment], combinedText: String, endMarker: AXTextMarker, lastRawText: String) {
+    ) -> (fragments: [InlineBlockFragment<Marker>], combinedText: String, endMarker: Marker, lastRawText: String) {
         let joined = join(rawEntries.map(\.piece))
-        var fragments: [InlineBlockFragment] = []
+        var fragments: [InlineBlockFragment<Marker>] = []
         fragments.reserveCapacity(rawEntries.count)
         for (idx, entry) in rawEntries.enumerated() {
             fragments.append(InlineBlockFragment(

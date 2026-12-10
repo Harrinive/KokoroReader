@@ -1,22 +1,20 @@
 import Foundation
 import ApplicationServices
 
-/// Live `DocumentSession` for WebKit (Safari), Chromium/Electron (Chrome, Arc, VS Code, Slack, Claude),
-/// and Gecko (Zotero / `llm-for-zotero`, Firefox).
-final class TextMarkerSession: DocumentSession {
+/// Live `DocumentSession` for WebKit (Safari, OpenResearch), Chromium/Electron (Chrome, Arc,
+/// VS Code, Slack, Claude), Gecko (Zotero / `llm-for-zotero`, Firefox), and simulated test backends.
+final class TextMarkerSession<B: TextMarkerBackend>: DocumentSession {
     let appInfo: CapturedAppInfo
     let adapterName = "TextMarkerAdapter"
     let initialSentences: [SentenceUnit]
     let selectionFingerprint: SelectionFingerprint?
 
-    private var targetElement: AXUIElement
-    private var capabilities: TextMarkerCapabilities
-    private let viewportElement: AXUIElement?
+    private var backend: B
     private let segmenter: SentenceSegmenter
     private let contentFilter: ContentFilter
     private let originAncestors: [AXNodeDescriptor]
 
-    private var cursorMarker: AXTextMarker
+    private var cursorMarker: B.Marker
     private var lastCommittedText: String
     private var previousCommittedText: String?
     private var fetchedParagraphCount = 0
@@ -26,21 +24,17 @@ final class TextMarkerSession: DocumentSession {
 
     init(
         appInfo: CapturedAppInfo,
-        targetElement: AXUIElement,
-        capabilities: TextMarkerCapabilities = .standard,
-        viewportElement: AXUIElement? = nil,
+        backend: B,
         initialSentences: [SentenceUnit],
         selectionFingerprint: SelectionFingerprint?,
-        endMarker: AXTextMarker,
+        endMarker: B.Marker,
         originAncestors: [AXNodeDescriptor],
         segmenter: SentenceSegmenter,
         contentFilter: ContentFilter,
         lastRawFragmentText: String? = nil
     ) {
         self.appInfo = appInfo
-        self.targetElement = targetElement
-        self.capabilities = capabilities
-        self.viewportElement = viewportElement
+        self.backend = backend
         self.initialSentences = initialSentences
         self.selectionFingerprint = selectionFingerprint
         self.cursorMarker = endMarker
@@ -63,21 +57,18 @@ final class TextMarkerSession: DocumentSession {
 
         var consecutiveSkips = 0
         var didRecoverThisStep = false
+        var checkedNonDuplicateMathEl: B.Element? = nil
 
         while fetchedParagraphCount < maxAutoContinueParagraphs {
-            let step = TextMarkerOps.tryStepNextParagraph(
-                from: cursorMarker,
-                on: targetElement,
-                capabilities: capabilities
-            )
+            let step = TextMarkerOps.tryStepNextParagraph(from: cursorMarker, on: backend)
 
-            guard let resolvedNext = step.nextMarker, !CFEqual(resolvedNext, cursorMarker) else {
+            guard let resolvedNext = step.nextMarker, resolvedNext != cursorMarker else {
                 let atDocEnd = isAtDocumentEnd(cursorMarker)
                 if !atDocEnd && !didRecoverThisStep && recoverTargetAndCursor() {
                     didRecoverThisStep = true
                     continue
                 }
-                AXHelpers.diagLog("[TextMarkerSession] EOF: nextParagraph did not advance after \(step.nudges) nudges (fetched=\(fetchedParagraphCount), atDocEnd=\(atDocEnd), gecko=\(capabilities.isGeckoStyle), nextParaErr=\(step.nextParaErr.rawValue), nextCharErr=\(step.nextCharErr.rawValue))")
+                AXHelpers.diagLog("[TextMarkerSession] EOF: nextParagraph did not advance after \(step.nudges) nudges (fetched=\(fetchedParagraphCount), atDocEnd=\(atDocEnd), gecko=\(backend.capabilities.isGeckoStyle), nextParaErr=\(step.nextParaErr.rawValue), nextCharErr=\(step.nextCharErr.rawValue))")
                 isStopped = true
                 return .stopped(.endOfDocument)
             }
@@ -86,28 +77,35 @@ final class TextMarkerSession: DocumentSession {
             let stepBase = step.stepBase
             let nudges = step.nudges
 
-            let paraRange = AXTextMarkerRangeCreate(kCFAllocatorDefault, stepBase, resolvedNext)
-            let rawText = (AXHelpers.copyParamAttr(
-                targetElement,
-                "AXStringForTextMarkerRange",
-                param: paraRange
-            ) as? String) ?? ""
+            let rawText = backend.string(from: stepBase, to: resolvedNext) ?? ""
 
-            let probeMarker = TextMarkerOps.probeMarker(
-                in: targetElement,
-                stepBase: stepBase,
-                stepEnd: resolvedNext,
-                capabilities: capabilities
-            )
-            let chain: [(element: AXUIElement, descriptor: AXNodeDescriptor)]
-            if let node = AXHelpers.asElement(
-                AXHelpers.copyParamAttr(targetElement, "AXUIElementForTextMarker", param: probeMarker)
-            ) {
-                chain = AXHelpers.ancestorChain(for: node, maxDepth: 32)
+            let probeMarker = TextMarkerOps.probeMarker(in: backend, stepBase: stepBase, stepEnd: resolvedNext)
+            let chain: [(element: B.Element, descriptor: AXNodeDescriptor)]
+            if let node = backend.element(for: probeMarker) {
+                chain = backend.ancestorChain(for: node, maxDepth: 32)
             } else {
                 chain = []
             }
             let ancestors = chain.map(\.descriptor)
+
+            // In WebKit (OpenResearch, Safari, WKWebView), KaTeX exposes both `.katex-mathml`
+            // (`AXDocumentMath`, one `\n`-prefixed token per step) and `.katex-html` right after it.
+            // Jump past the duplicate `AXDocumentMath` block in one step so the visual copy reads
+            // smoothly once without tripping `maxConsecutiveSkips` or stuttering per symbol.
+            if !backend.capabilities.isGeckoStyle {
+                let (mathSkip, updatedChecked) = TextMarkerOps.skipDuplicateWebKitMathMLIfPresent(
+                    in: chain,
+                    backend: backend,
+                    currentStepEnd: resolvedNext,
+                    skipIfElementEquals: checkedNonDuplicateMathEl
+                )
+                checkedNonDuplicateMathEl = updatedChecked
+                if let skip = mathSkip {
+                    AXHelpers.diagLog("[TextMarkerSession] skipped duplicate WebKit AXDocumentMath before visual math \"\(skip.nextStepText.replacingOccurrences(of: "\n", with: "\\n").prefix(48))\"")
+                    cursorMarker = skip.mathEndMarker
+                    continue
+                }
+            }
 
             let decision = contentFilter.evaluate(
                 text: rawText,
@@ -145,8 +143,7 @@ final class TextMarkerSession: DocumentSession {
                 let blockEl = InlineBlockCoalescer.enclosingBlockIndex(in: ancestors).map { chain[$0].element }
 
                 let coalesced = InlineBlockCoalescer.coalesceFollowingInlineFragments(
-                    target: targetElement,
-                    capabilities: capabilities,
+                    backend: backend,
                     initialStart: stepBase,
                     initialEnd: resolvedNext,
                     initialText: rawText,
@@ -176,10 +173,7 @@ final class TextMarkerSession: DocumentSession {
                 }
 
                 let sentences = TextMarkerAnchor.buildSentences(
-                    target: targetElement,
-                    capabilities: capabilities,
-                    viewportElement: viewportElement,
-                    appPID: appInfo.pid,
+                    backend: backend,
                     fragments: coalesced.fragments,
                     blockText: coalesced.combinedText,
                     segmenter: segmenter,
@@ -203,16 +197,16 @@ final class TextMarkerSession: DocumentSession {
 
     // MARK: - Stale-Marker Self-Healing (Chromium/Electron React re-renders)
 
-    private func isAtDocumentEnd(_ marker: AXTextMarker) -> Bool {
-        guard let endM = AXHelpers.asTextMarker(AXHelpers.copyAttr(targetElement, "AXEndTextMarker")) else {
+    private func isAtDocumentEnd(_ marker: B.Marker) -> Bool {
+        guard let endM = backend.endMarker() else {
             return false
         }
-        if CFEqual(marker, endM) {
+        if marker == endM {
             return true
         }
-        if capabilities.supportsIndexForMarker,
-           let mIdx = TextMarkerOps.markerIndex(marker, on: targetElement, capabilities: capabilities),
-           let eIdx = TextMarkerOps.markerIndex(endM, on: targetElement, capabilities: capabilities) {
+        if backend.capabilities.supportsIndexForMarker,
+           let mIdx = TextMarkerOps.markerIndex(marker, on: backend),
+           let eIdx = TextMarkerOps.markerIndex(endM, on: backend) {
             return mIdx >= eIdx
         }
         return false
@@ -230,38 +224,24 @@ final class TextMarkerSession: DocumentSession {
     /// Recovers from stale Electron/Chromium `targetElement` handles or `AXTextMarker`s invalidated
     /// by React re-renders (e.g. Claude Desktop floating Reply popup / hover state updates).
     private func recoverTargetAndCursor() -> Bool {
-        let appEl = AXHelpers.applicationElement(for: appInfo.pid)
-        AXHelpers.enableWebAccessibilityIfNeeded(appElement: appEl, appInfo: appInfo, force: true)
-
-        // 1. Refresh targetElement if it stopped responding (e.g. invalid UI element)
-        let targetAlive = AXHelpers.stringAttr(targetElement, kAXRoleAttribute) != nil
-            && AXHelpers.copyAttr(targetElement, "AXStartTextMarker") != nil
-        if !targetAlive,
-           let win = AXHelpers.elementAttr(appEl, kAXFocusedWindowAttribute)
-            ?? AXHelpers.elementAttr(appEl, kAXMainWindowAttribute) {
-            let webAreas = AXHelpers.findWebAreas(in: win)
-            let freshTarget = webAreas.first(where: { AXHelpers.copyAttr($0, "AXStartTextMarker") != nil })
-                ?? AXHelpers.findMarkerContainers(in: win).first(where: { AXHelpers.copyAttr($0, "AXStartTextMarker") != nil })
-            if let freshTarget = freshTarget {
-                AXHelpers.applyDefaultTimeout(freshTarget)
-                targetElement = freshTarget
-                capabilities = TextMarkerCapabilities.detect(for: freshTarget)
-                let retry = TextMarkerOps.tryStepNextParagraph(from: cursorMarker, on: targetElement, capabilities: capabilities)
-                if let nm = retry.nextMarker, !CFEqual(nm, cursorMarker) {
-                    AXHelpers.diagLog("[TextMarkerSession] Recovered via refreshed marker container")
-                    return true
-                }
+        // 1. Refresh backend if the target element stopped responding (e.g. invalid UI element)
+        if let fresh = backend.refreshTargetIfNeeded(appInfo: appInfo) {
+            backend = fresh
+            let retry = TextMarkerOps.tryStepNextParagraph(from: cursorMarker, on: backend)
+            if let nm = retry.nextMarker, nm != cursorMarker {
+                AXHelpers.diagLog("[TextMarkerSession] Recovered via refreshed marker container")
+                return true
             }
         }
 
         // 2. Re-anchor cursorMarker by matching the last committed paragraph text
         guard !lastCommittedText.isEmpty else { return false }
 
-        var startCandidates: [(String, AXTextMarker, Int)] = []
-        if let selRange = AXHelpers.asTextMarkerRange(AXHelpers.copyAttr(targetElement, "AXSelectedTextMarkerRange")) {
-            startCandidates.append(("selection", AXTextMarkerRangeCopyStartMarker(selRange), 100))
+        var startCandidates: [(String, B.Marker, Int)] = []
+        if let selRange = backend.selectedRange() {
+            startCandidates.append(("selection", selRange.start, 100))
         }
-        if let docStart = AXHelpers.asTextMarker(AXHelpers.copyAttr(targetElement, "AXStartTextMarker")) {
+        if let docStart = backend.startMarker() {
             startCandidates.append(("docStart", docStart, 300))
         }
 
@@ -284,23 +264,18 @@ final class TextMarkerSession: DocumentSession {
     private func findParagraphEndMatching(
         targetText: String,
         previousText: String?,
-        startingFrom startMarker: AXTextMarker,
+        startingFrom startMarker: B.Marker,
         maxSteps: Int
-    ) -> AXTextMarker? {
+    ) -> B.Marker? {
         var cur = startMarker
         var prevNorm = ""
-        var firstFallbackMatch: AXTextMarker?
+        var firstFallbackMatch: B.Marker?
 
         for _ in 0..<maxSteps {
-            let step = TextMarkerOps.tryStepNextParagraph(from: cur, on: targetElement, capabilities: capabilities)
-            guard let nextM = step.nextMarker, !CFEqual(nextM, cur) else { break }
+            let step = TextMarkerOps.tryStepNextParagraph(from: cur, on: backend)
+            guard let nextM = step.nextMarker, nextM != cur else { break }
 
-            let paraRange = AXTextMarkerRangeCreate(kCFAllocatorDefault, step.stepBase, nextM)
-            let raw = (AXHelpers.copyParamAttr(
-                targetElement,
-                "AXStringForTextMarkerRange",
-                param: paraRange
-            ) as? String) ?? ""
+            let raw = backend.string(from: step.stepBase, to: nextM) ?? ""
             let norm = Self.normalizeForMatch(raw)
 
             if !norm.isEmpty {

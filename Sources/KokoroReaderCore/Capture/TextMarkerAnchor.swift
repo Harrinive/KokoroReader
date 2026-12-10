@@ -1,14 +1,16 @@
 import Foundation
 import ApplicationServices
 
-/// Entry tying a UTF-16 range inside a sentence's `displayText` to a live `AXTextMarkerRange`.
-final class WordMarkerSpan {
+/// Entry tying a UTF-16 range inside a sentence's `displayText` to a live marker range.
+final class WordMarkerSpan<Marker: Equatable & Sendable>: @unchecked Sendable {
     let utf16Range: NSRange
-    let markerRange: AXTextMarkerRange
+    let startMarker: Marker
+    let endMarker: Marker
 
-    init(utf16Range: NSRange, markerRange: AXTextMarkerRange) {
+    init(utf16Range: NSRange, startMarker: Marker, endMarker: Marker) {
         self.utf16Range = utf16Range
-        self.markerRange = markerRange
+        self.startMarker = startMarker
+        self.endMarker = endMarker
     }
 }
 
@@ -16,21 +18,17 @@ final class WordMarkerSpan {
 /// Allows initial selection capture to return immediately (dispatching TTS HTTP #0 right away)
 /// while AX word-marker stepping runs concurrently on a background queue, with an optional
 /// two-stage barrier so sentence #0 never waits for sentences 1..N on multi-sentence blocks.
-final class BlockWordSpans: @unchecked Sendable {
-    private static let buildQueue = DispatchQueue(
-        label: "com.harry.kokororeader.wordspans",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
+final class BlockWordSpans<Marker: Equatable & Sendable>: @unchecked Sendable {
+    private static var buildQueue: DispatchQueue { _BlockWordSpansQueue.shared }
 
     private let lock = NSLock()
     private let firstStageGroup = DispatchGroup()
     private let fullGroup = DispatchGroup()
     private let firstStageLimitUTF16: Int
     private var firstStageReleased = false
-    private var spans: [WordMarkerSpan] = []
+    private var spans: [WordMarkerSpan<Marker>] = []
 
-    init(immediate spans: [WordMarkerSpan]) {
+    init(immediate spans: [WordMarkerSpan<Marker>]) {
         self.firstStageLimitUTF16 = Int.max
         self.firstStageReleased = true
         self.spans = spans
@@ -38,13 +36,13 @@ final class BlockWordSpans: @unchecked Sendable {
 
     init(
         firstStageLimitUTF16: Int = Int.max,
-        asyncBuild: @escaping @Sendable (@escaping @Sendable ([WordMarkerSpan]) -> Void) -> [WordMarkerSpan]
+        asyncBuild: @escaping @Sendable (@escaping @Sendable ([WordMarkerSpan<Marker>]) -> Void) -> [WordMarkerSpan<Marker>]
     ) {
         self.firstStageLimitUTF16 = firstStageLimitUTF16
         firstStageGroup.enter()
         fullGroup.enter()
         Self.buildQueue.async { [weak self] in
-            let onFirstStage: @Sendable ([WordMarkerSpan]) -> Void = { [weak self] partial in
+            let onFirstStage: @Sendable ([WordMarkerSpan<Marker>]) -> Void = { [weak self] partial in
                 guard let self = self else { return }
                 self.lock.lock()
                 let shouldLeave = !self.firstStageReleased
@@ -74,7 +72,7 @@ final class BlockWordSpans: @unchecked Sendable {
         }
     }
 
-    func resolvedSpans(upToUTF16 neededEnd: Int? = nil) -> [WordMarkerSpan] {
+    func resolvedSpans(upToUTF16 neededEnd: Int? = nil) -> [WordMarkerSpan<Marker>] {
         if let end = neededEnd, end <= firstStageLimitUTF16 {
             firstStageGroup.wait()
         } else {
@@ -87,37 +85,39 @@ final class BlockWordSpans: @unchecked Sendable {
     }
 }
 
-/// Live `TextAnchor` backed by macOS `AXTextMarkerRange`s (Safari, Chrome, Arc, VS Code / Electron, Zotero / Firefox).
-/// Queries `AXBoundsForTextMarkerRange` dynamically so scroll/resize updates stay accurate.
-final class TextMarkerAnchor: TextAnchor {
-    private let targetElement: AXUIElement
-    private let appPID: pid_t
-    private let sliceUTF16Range: NSRange
-    private let blockSpans: BlockWordSpans
-    private let viewportElement: AXUIElement?
+private enum _BlockWordSpansQueue {
+    static let shared = DispatchQueue(
+        label: "com.harry.kokororeader.wordspans",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+}
 
-    private var resolvedLocalSpans: [WordMarkerSpan]?
-    private var resolvedSentenceRange: AXTextMarkerRange?
+/// Live `TextAnchor` backed by a `TextMarkerBackend` (Safari, Chrome, Arc, VS Code / Electron, Zotero / Firefox,
+/// or a simulated test backend). Queries bounds dynamically so scroll/resize updates stay accurate.
+final class TextMarkerAnchor<B: TextMarkerBackend>: TextAnchor {
+    private let backend: B
+    private let sliceUTF16Range: NSRange
+    private let blockSpans: BlockWordSpans<B.Marker>
+
+    private var resolvedLocalSpans: [WordMarkerSpan<B.Marker>]?
+    private var resolvedSentenceRange: (start: B.Marker, end: B.Marker)?
 
     // Short-lived window frame cache avoids redundant AXFocusedWindow/AXFrame IPC on every word tick.
     private var cachedFrame: CGRect?
     private var cachedFrameTime: CFAbsoluteTime = 0
 
     init(
-        targetElement: AXUIElement,
-        appPID: pid_t,
+        backend: B,
         sliceUTF16Range: NSRange,
-        blockSpans: BlockWordSpans,
-        viewportElement: AXUIElement? = nil
+        blockSpans: BlockWordSpans<B.Marker>
     ) {
-        self.targetElement = targetElement
-        self.appPID = appPID
+        self.backend = backend
         self.sliceUTF16Range = sliceUTF16Range
         self.blockSpans = blockSpans
-        self.viewportElement = viewportElement
     }
 
-    private func ensureLocalSpans() -> ([WordMarkerSpan], AXTextMarkerRange?) {
+    private func ensureLocalSpans() -> ([WordMarkerSpan<B.Marker>], (start: B.Marker, end: B.Marker)?) {
         if let cached = resolvedLocalSpans {
             return (cached, resolvedSentenceRange)
         }
@@ -125,22 +125,24 @@ final class TextMarkerAnchor: TextAnchor {
         let sEnd = sLoc + sliceUTF16Range.length
         let allSpans = blockSpans.resolvedSpans(upToUTF16: sEnd)
 
-        var localSpans: [WordMarkerSpan] = []
+        var localSpans: [WordMarkerSpan<B.Marker>] = []
         for span in allSpans {
             let inter = NSIntersectionRange(span.utf16Range, sliceUTF16Range)
             if inter.length > 0 {
                 let localRange = NSRange(location: inter.location - sLoc, length: inter.length)
-                localSpans.append(WordMarkerSpan(utf16Range: localRange, markerRange: span.markerRange))
+                localSpans.append(WordMarkerSpan(
+                    utf16Range: localRange,
+                    startMarker: span.startMarker,
+                    endMarker: span.endMarker
+                ))
             } else if span.utf16Range.location >= sEnd {
                 break
             }
         }
 
-        let sentenceMarkerRange: AXTextMarkerRange?
+        let sentenceMarkerRange: (B.Marker, B.Marker)?
         if let first = localSpans.first, let last = localSpans.last {
-            let sm = AXTextMarkerRangeCopyStartMarker(first.markerRange)
-            let em = AXTextMarkerRangeCopyEndMarker(last.markerRange)
-            sentenceMarkerRange = AXTextMarkerRangeCreate(kCFAllocatorDefault, sm, em)
+            sentenceMarkerRange = (first.startMarker, last.endMarker)
         } else {
             sentenceMarkerRange = nil
         }
@@ -155,24 +157,10 @@ final class TextMarkerAnchor: TextAnchor {
         if now - cachedFrameTime < 0.12 {
             return cachedFrame
         }
-        let computed = computeLiveWindowFrame()
+        let computed = backend.liveWindowFrame()
         cachedFrame = computed
         cachedFrameTime = now
         return computed
-    }
-
-    private func computeLiveWindowFrame() -> CGRect? {
-        guard let winFrame = AXHelpers.focusedWindowFrame(for: appPID) else { return nil }
-        if let viewport = viewportElement,
-           let vpFrame = AXHelpers.asRect(AXHelpers.copyAttr(viewport, "AXFrame")),
-           !vpFrame.isNull, !vpFrame.isInfinite,
-           vpFrame.width >= 80, vpFrame.height >= 80 {
-            let clipped = winFrame.intersection(vpFrame)
-            if !clipped.isNull, clipped.width >= 80, clipped.height >= 80 {
-                return clipped
-            }
-        }
-        return winFrame
     }
 
     func sentenceLineRects() -> [CGRect] {
@@ -182,9 +170,8 @@ final class TextMarkerAnchor: TextAnchor {
         wordRects.reserveCapacity(wordSpans.count)
 
         for span in wordSpans {
-            if let rect = AXHelpers.asRect(
-                AXHelpers.copyParamAttr(targetElement, "AXBoundsForTextMarkerRange", param: span.markerRange)
-            ), AXHelpers.isPlausibleWordRect(rect, windowFrame: winFrame) {
+            if let rect = backend.bounds(from: span.startMarker, to: span.endMarker),
+               AXHelpers.isPlausibleWordRect(rect, windowFrame: winFrame) {
                 wordRects.append(rect)
             }
         }
@@ -194,9 +181,8 @@ final class TextMarkerAnchor: TextAnchor {
         }
 
         if let sRange = sentenceRange,
-           let rect = AXHelpers.asRect(
-               AXHelpers.copyParamAttr(targetElement, "AXBoundsForTextMarkerRange", param: sRange)
-           ), !rect.isNull, !rect.isInfinite, rect.width >= 2, rect.height >= 4 {
+           let rect = backend.bounds(from: sRange.start, to: sRange.end),
+           !rect.isNull, !rect.isInfinite, rect.width >= 2, rect.height >= 4 {
             if let win = winFrame, !rect.intersects(win.insetBy(dx: -4, dy: -4)) {
                 return []
             }
@@ -217,9 +203,8 @@ final class TextMarkerAnchor: TextAnchor {
 
         for span in wordSpans {
             if NSIntersectionRange(span.utf16Range, utf16Range).length > 0 {
-                if let rect = AXHelpers.asRect(
-                    AXHelpers.copyParamAttr(targetElement, "AXBoundsForTextMarkerRange", param: span.markerRange)
-                ), AXHelpers.isPlausibleWordRect(rect, windowFrame: winFrame) {
+                if let rect = backend.bounds(from: span.startMarker, to: span.endMarker),
+                   AXHelpers.isPlausibleWordRect(rect, windowFrame: winFrame) {
                     rects.append(rect)
                 }
             }
@@ -230,12 +215,9 @@ final class TextMarkerAnchor: TextAnchor {
     // MARK: - Block -> Anchored Sentences
 
     static func buildSentences(
-        target: AXUIElement,
-        capabilities: TextMarkerCapabilities = .standard,
-        viewportElement: AXUIElement? = nil,
-        appPID: pid_t,
-        blockStart: AXTextMarker,
-        blockEnd: AXTextMarker,
+        backend: B,
+        blockStart: B.Marker,
+        blockEnd: B.Marker,
         blockText: String,
         segmenter: SentenceSegmenter,
         isContinued: Bool,
@@ -249,10 +231,7 @@ final class TextMarkerAnchor: TextAnchor {
             isMath: false
         )
         return buildSentences(
-            target: target,
-            capabilities: capabilities,
-            viewportElement: viewportElement,
-            appPID: appPID,
+            backend: backend,
             fragments: [fragment],
             blockText: blockText,
             segmenter: segmenter,
@@ -262,11 +241,8 @@ final class TextMarkerAnchor: TextAnchor {
     }
 
     static func buildSentences(
-        target: AXUIElement,
-        capabilities: TextMarkerCapabilities = .standard,
-        viewportElement: AXUIElement? = nil,
-        appPID: pid_t,
-        fragments: [InlineBlockFragment],
+        backend: B,
+        fragments: [InlineBlockFragment<B.Marker>],
         blockText: String,
         segmenter: SentenceSegmenter,
         isContinued: Bool,
@@ -275,10 +251,7 @@ final class TextMarkerAnchor: TextAnchor {
         let slices = segmenter.segment(blockText)
         guard !slices.isEmpty else { return [] }
         return buildSentences(
-            target: target,
-            capabilities: capabilities,
-            viewportElement: viewportElement,
-            appPID: appPID,
+            backend: backend,
             fragments: fragments,
             blockText: blockText,
             entries: slices.map { ($0, isContinued) },
@@ -287,12 +260,9 @@ final class TextMarkerAnchor: TextAnchor {
     }
 
     static func buildSentences(
-        target: AXUIElement,
-        capabilities: TextMarkerCapabilities = .standard,
-        viewportElement: AXUIElement? = nil,
-        appPID: pid_t,
-        blockStart: AXTextMarker,
-        blockEnd: AXTextMarker,
+        backend: B,
+        blockStart: B.Marker,
+        blockEnd: B.Marker,
         blockText: String,
         entries: [(SentenceSlice, Bool)],
         asyncWordSpans: Bool = false
@@ -305,10 +275,7 @@ final class TextMarkerAnchor: TextAnchor {
             isMath: false
         )
         return buildSentences(
-            target: target,
-            capabilities: capabilities,
-            viewportElement: viewportElement,
-            appPID: appPID,
+            backend: backend,
             fragments: [fragment],
             blockText: blockText,
             entries: entries,
@@ -317,11 +284,8 @@ final class TextMarkerAnchor: TextAnchor {
     }
 
     static func buildSentences(
-        target: AXUIElement,
-        capabilities: TextMarkerCapabilities = .standard,
-        viewportElement: AXUIElement? = nil,
-        appPID: pid_t,
-        fragments: [InlineBlockFragment],
+        backend: B,
+        fragments: [InlineBlockFragment<B.Marker>],
         blockText: String,
         entries: [(SentenceSlice, Bool)],
         asyncWordSpans: Bool = false
@@ -337,15 +301,13 @@ final class TextMarkerAnchor: TextAnchor {
         // blocks, release the first-stage barrier as soon as sentence #0's spans are built so
         // MainActor highlighting never waits for sentences 1..N.
         // For background-fetched continuation chunks, build immediately on that background thread.
-        let blockSpans: BlockWordSpans
+        let blockSpans: BlockWordSpans<B.Marker>
         if asyncWordSpans {
-            nonisolated(unsafe) let targetRef = target
             let firstEntryEnd = entries[0].0.utf16Range.location + entries[0].0.utf16Range.length
             let stageLimit = (entries.count > 1 && firstEntryEnd < maxNeededUTF16) ? firstEntryEnd : Int.max
             blockSpans = BlockWordSpans(firstStageLimitUTF16: stageLimit) { onFirstStageReady in
                 buildWordMarkerSpans(
-                    target: targetRef,
-                    capabilities: capabilities,
+                    backend: backend,
                     fragments: fragments,
                     stopAtUTF16: maxNeededUTF16,
                     firstStageUTF16: stageLimit < Int.max ? stageLimit : nil,
@@ -354,8 +316,7 @@ final class TextMarkerAnchor: TextAnchor {
             }
         } else {
             let built = buildWordMarkerSpans(
-                target: target,
-                capabilities: capabilities,
+                backend: backend,
                 fragments: fragments,
                 stopAtUTF16: maxNeededUTF16
             )
@@ -367,11 +328,9 @@ final class TextMarkerAnchor: TextAnchor {
 
         for (slice, isContinued) in entries {
             let anchor = TextMarkerAnchor(
-                targetElement: target,
-                appPID: appPID,
+                backend: backend,
                 sliceUTF16Range: slice.utf16Range,
-                blockSpans: blockSpans,
-                viewportElement: viewportElement
+                blockSpans: blockSpans
             )
             units.append(SentenceUnit(
                 displayText: slice.displayText,
@@ -385,17 +344,15 @@ final class TextMarkerAnchor: TextAnchor {
     }
 
     private static func buildWordMarkerSpans(
-        target: AXUIElement,
-        capabilities: TextMarkerCapabilities,
-        fragments: [InlineBlockFragment],
+        backend: B,
+        fragments: [InlineBlockFragment<B.Marker>],
         stopAtUTF16: Int,
         firstStageUTF16: Int? = nil,
-        onFirstStageReady: (([WordMarkerSpan]) -> Void)? = nil
-    ) -> [WordMarkerSpan] {
+        onFirstStageReady: (([WordMarkerSpan<B.Marker>]) -> Void)? = nil
+    ) -> [WordMarkerSpan<B.Marker>] {
         if fragments.count == 1, let only = fragments.first, only.utf16Offset == 0, !only.isMath {
             return buildWordMarkerSpans(
-                target: target,
-                capabilities: capabilities,
+                backend: backend,
                 blockStart: only.startMarker,
                 blockEnd: only.endMarker,
                 blockText: only.rawText,
@@ -405,8 +362,8 @@ final class TextMarkerAnchor: TextAnchor {
             )
         }
 
-        let skipChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FFFC}"))
-        var allSpans: [WordMarkerSpan] = []
+        let skipChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FFFC}\u{200B}"))
+        var allSpans: [WordMarkerSpan<B.Marker>] = []
         var firedFirstStage = false
 
         for frag in fragments {
@@ -426,15 +383,14 @@ final class TextMarkerAnchor: TextAnchor {
                     ? tightLocal
                     : NSRange(location: 0, length: fragNS.length)
                 let shifted = NSRange(location: frag.utf16Offset + localRange.location, length: localRange.length)
-                let markerRange = TextMarkerOps.tightenedMarkerRange(
-                    target: target,
-                    capabilities: capabilities,
+                let (tStart, tEnd) = TextMarkerOps.tightenedMarkerRange(
+                    backend: backend,
                     start: frag.startMarker,
                     end: frag.endMarker,
                     piece: frag.rawText,
                     skipChars: skipChars
                 )
-                allSpans.append(WordMarkerSpan(utf16Range: shifted, markerRange: markerRange))
+                allSpans.append(WordMarkerSpan(utf16Range: shifted, startMarker: tStart, endMarker: tEnd))
                 if !firedFirstStage, let firstLimit = firstStageUTF16,
                    shifted.location + shifted.length >= firstLimit {
                     firedFirstStage = true
@@ -449,8 +405,7 @@ final class TextMarkerAnchor: TextAnchor {
                 : nil
             let baseSpansBeforeFrag = allSpans
             let localSpans = buildWordMarkerSpans(
-                target: target,
-                capabilities: capabilities,
+                backend: backend,
                 blockStart: frag.startMarker,
                 blockEnd: frag.endMarker,
                 blockText: frag.rawText,
@@ -467,7 +422,8 @@ final class TextMarkerAnchor: TextAnchor {
                                 location: frag.utf16Offset + span.utf16Range.location,
                                 length: span.utf16Range.length
                             ),
-                            markerRange: span.markerRange
+                            startMarker: span.startMarker,
+                            endMarker: span.endMarker
                         ))
                     }
                     onFirstStageReady?(combined)
@@ -479,22 +435,25 @@ final class TextMarkerAnchor: TextAnchor {
                     ? tightLocal
                     : NSRange(location: 0, length: fragNS.length)
                 let shifted = NSRange(location: frag.utf16Offset + localRange.location, length: localRange.length)
-                let markerRange = TextMarkerOps.tightenedMarkerRange(
-                    target: target,
-                    capabilities: capabilities,
+                let (tStart, tEnd) = TextMarkerOps.tightenedMarkerRange(
+                    backend: backend,
                     start: frag.startMarker,
                     end: frag.endMarker,
                     piece: frag.rawText,
                     skipChars: skipChars
                 )
-                allSpans.append(WordMarkerSpan(utf16Range: shifted, markerRange: markerRange))
+                allSpans.append(WordMarkerSpan(utf16Range: shifted, startMarker: tStart, endMarker: tEnd))
             } else {
                 for span in localSpans {
                     let shifted = NSRange(
                         location: frag.utf16Offset + span.utf16Range.location,
                         length: span.utf16Range.length
                     )
-                    allSpans.append(WordMarkerSpan(utf16Range: shifted, markerRange: span.markerRange))
+                    allSpans.append(WordMarkerSpan(
+                        utf16Range: shifted,
+                        startMarker: span.startMarker,
+                        endMarker: span.endMarker
+                    ))
                 }
             }
             if !firedFirstStage, let firstLimit = firstStageUTF16,
@@ -508,25 +467,24 @@ final class TextMarkerAnchor: TextAnchor {
     }
 
     private static func buildWordMarkerSpans(
-        target: AXUIElement,
-        capabilities: TextMarkerCapabilities,
-        blockStart: AXTextMarker,
-        blockEnd: AXTextMarker,
+        backend: B,
+        blockStart: B.Marker,
+        blockEnd: B.Marker,
         blockText: String,
         stopAtUTF16: Int? = nil,
         firstStageUTF16: Int? = nil,
-        onFirstStageReady: (([WordMarkerSpan]) -> Void)? = nil
-    ) -> [WordMarkerSpan] {
+        onFirstStageReady: (([WordMarkerSpan<B.Marker>]) -> Void)? = nil
+    ) -> [WordMarkerSpan<B.Marker>] {
         let ns = blockText as NSString
         let totalLen = ns.length
         guard totalLen > 0 else { return [] }
         let limitUTF16 = min(totalLen, stopAtUTF16 ?? totalLen)
-        let blockEndIdx = TextMarkerOps.markerIndex(blockEnd, on: target, capabilities: capabilities)
+        let blockEndIdx = TextMarkerOps.markerIndex(blockEnd, on: backend)
 
         // Cap word-marker stepping on giant selections (e.g., 2000+ words) so capture stays instant (<150ms)
         let maxWordSteps = min(900, max(120, totalLen))
-        let skipChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FFFC}"))
-        var spans: [WordMarkerSpan] = []
+        let skipChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FFFC}\u{200B}"))
+        var spans: [WordMarkerSpan<B.Marker>] = []
         var firedFirstStage = false
 
         // In Chromium/Electron (Antigravity, Claude, Chrome, Slack), `AXNextParagraphEndTextMarkerForTextMarker`
@@ -535,18 +493,15 @@ final class TextMarkerAnchor: TextAnchor {
         // `AXStaticText` node so every word in continued paragraphs gets pixel-accurate highlight bounds.
         var cur = blockStart
         for _ in 0..<4 {
-            if CFEqual(cur, blockEnd) { break }
-            if let eIdx = blockEndIdx, let cIdx = TextMarkerOps.markerIndex(cur, on: target, capabilities: capabilities), cIdx >= eIdx {
+            if cur == blockEnd { break }
+            if let eIdx = blockEndIdx, let cIdx = TextMarkerOps.markerIndex(cur, on: backend), cIdx >= eIdx {
                 break
             }
-            guard let nudged = AXHelpers.asTextMarker(
-                AXHelpers.copyParamAttr(target, "AXNextTextMarkerForTextMarker", param: cur)
-            ), !CFEqual(nudged, cur) else { break }
-            if let eIdx = blockEndIdx, let nIdx = TextMarkerOps.markerIndex(nudged, on: target, capabilities: capabilities), nIdx > eIdx {
+            guard let nudged = backend.nextChar(from: cur).1, nudged != cur else { break }
+            if let eIdx = blockEndIdx, let nIdx = TextMarkerOps.markerIndex(nudged, on: backend), nIdx > eIdx {
                 break
             }
-            let gapRange = AXTextMarkerRangeCreate(kCFAllocatorDefault, cur, nudged)
-            let gapStr = (AXHelpers.copyParamAttr(target, "AXStringForTextMarkerRange", param: gapRange) as? String) ?? ""
+            let gapStr = backend.string(from: cur, to: nudged) ?? ""
             if gapStr.trimmingCharacters(in: skipChars).isEmpty {
                 cur = nudged
             } else {
@@ -556,31 +511,26 @@ final class TextMarkerAnchor: TextAnchor {
         var offset = 0
 
         for _ in 0..<maxWordSteps {
-            if offset >= limitUTF16 || CFEqual(cur, blockEnd) { break }
-            if let eIdx = blockEndIdx, let cIdx = TextMarkerOps.markerIndex(cur, on: target, capabilities: capabilities), cIdx >= eIdx {
+            if offset >= limitUTF16 || cur == blockEnd { break }
+            if let eIdx = blockEndIdx, let cIdx = TextMarkerOps.markerIndex(cur, on: backend), cIdx >= eIdx {
                 break
             }
 
-            guard let (wordStart, rawNextM) = TextMarkerOps.nextWordStep(from: cur, on: target, capabilities: capabilities) else {
+            guard let (wordStart, rawNextM) = TextMarkerOps.nextWordStep(from: cur, on: backend) else {
                 break
             }
-            if CFEqual(rawNextM, cur) { break }
+            if rawNextM == cur { break }
 
-            let nextM: AXTextMarker
+            let nextM: B.Marker
             if let eIdx = blockEndIdx,
-               let nIdx = TextMarkerOps.markerIndex(rawNextM, on: target, capabilities: capabilities),
+               let nIdx = TextMarkerOps.markerIndex(rawNextM, on: backend),
                nIdx > eIdx {
                 nextM = blockEnd
             } else {
                 nextM = rawNextM
             }
 
-            let wordRange = AXTextMarkerRangeCreate(kCFAllocatorDefault, wordStart, nextM)
-            guard let piece = AXHelpers.copyParamAttr(
-                target,
-                "AXStringForTextMarkerRange",
-                param: wordRange
-            ) as? String, !piece.isEmpty else {
+            guard let piece = backend.string(from: wordStart, to: nextM), !piece.isEmpty else {
                 cur = nextM
                 continue
             }
@@ -620,16 +570,15 @@ final class TextMarkerAnchor: TextAnchor {
                 let tightRange = ns.range(of: trimmedText, options: [], range: matchedRange)
                 let finalRange = tightRange.location != NSNotFound ? tightRange : matchedRange
 
-                let tightMarkerRange = TextMarkerOps.tightenedMarkerRange(
-                    target: target,
-                    capabilities: capabilities,
+                let (tStart, tEnd) = TextMarkerOps.tightenedMarkerRange(
+                    backend: backend,
                     start: wordStart,
                     end: nextM,
                     piece: piece,
                     skipChars: skipChars
                 )
 
-                spans.append(WordMarkerSpan(utf16Range: finalRange, markerRange: tightMarkerRange))
+                spans.append(WordMarkerSpan(utf16Range: finalRange, startMarker: tStart, endMarker: tEnd))
             }
 
             if !firedFirstStage, let firstLimit = firstStageUTF16, offset >= firstLimit {

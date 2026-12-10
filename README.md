@@ -5,7 +5,8 @@ A lightweight, native macOS menu-bar global text-to-speech reader powered by a l
 Unlike clipboard-only TTS wrappers, KokoroReader integrates directly with macOS Accessibility (`AXTextMarkerRange` / `AXBoundsForTextMarkerRange`) to support **full-sentence snapping**, **paragraph-by-paragraph auto-continuation**, **code-block stopping**, and **real-time word-level in-place highlighting** across Safari, Chromium browsers, and Electron/VS Code webviews—with an automatic **macOS 26 Liquid Glass** karaoke subtitle bar fallback everywhere else.
 
 ## Features
-- **Global Hotkey (`⌥Esc`)**: Select any text (even just a few words mid-sentence) and press `Option+Esc` to start reading; press `Option+Esc` again to stop immediately.
+- **Global Hotkey (`⌥Esc`)**: Select any text (even just a few words mid-sentence) and press `Option+Esc` to start reading; press `Option+Esc` again to pause/resume (or jump directly to a newly selected passage).
+- **Live Speed Shortcuts (`⌥-`, `⌥=`, `⌥0`)**: While a reading session is active or paused, press `Option+-` (`⌥-`) to slow down by `0.10x`, `Option+=` (`⌥=`) to speed up by `0.10x` (range `0.75x–2.25x`), and `Option+0` (`⌥0`) to reset to `1.00x` with real-time pitch-preserving adjustment and a compact floating speed pill when the Subtitle HUD is hidden. Inactive when idle so normal Option-key typing in other apps stays untouched.
 - **Smart Sentence Snapping & Streaming Pipeline**:
   - Automatically snaps partial selections outward to full sentence boundaries.
   - Client-side English sentence segmentation (`NLTokenizer` + technical/academic abbreviation protection, PDF de-hyphenation, glued-sentence recovery).

@@ -25,9 +25,6 @@ private final class HUDInteractiveSlider: NSSlider {
 /// or when the user enables HUD mode. Never steals keyboard focus from the active app.
 @MainActor
 final class SubtitleHUDController {
-    private static let minSpeed: Double = 0.75
-    private static let maxSpeed: Double = 2.25
-
     private let panel: NSPanel
     private let textField: NSTextField
     private let statusLabel: NSTextField
@@ -111,25 +108,25 @@ final class SubtitleHUDController {
         let hideBtn = Self.makeSymbolButton(symbol: "xmark", tooltip: "Hide Subtitle Bar (keeps reading)")
 
         let slider = HUDInteractiveSlider(
-            value: 1.0,
-            minValue: Self.minSpeed,
-            maxValue: Self.maxSpeed,
+            value: ReaderSettings.defaultSpeed,
+            minValue: ReaderSettings.minSpeed,
+            maxValue: ReaderSettings.maxSpeed,
             target: nil,
             action: nil
         )
         slider.translatesAutoresizingMaskIntoConstraints = false
         slider.isContinuous = true
         slider.controlSize = .small
-        slider.toolTip = "Reading speed (0.75x – 2.25x)"
+        slider.toolTip = "Reading speed (0.75x – 2.25x) • Shortcuts: ⌥- / ⌥="
         slider.widthAnchor.constraint(equalToConstant: 108).isActive = true
 
-        let spdValueBtn = NSButton(title: Self.formatSpeed(1.0), target: nil, action: nil)
+        let spdValueBtn = NSButton(title: Self.formatSpeed(ReaderSettings.defaultSpeed), target: nil, action: nil)
         spdValueBtn.translatesAutoresizingMaskIntoConstraints = false
         spdValueBtn.bezelStyle = .inline
         spdValueBtn.isBordered = false
         spdValueBtn.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
         spdValueBtn.contentTintColor = .secondaryLabelColor
-        spdValueBtn.toolTip = "Click to reset speed to 1.0x"
+        spdValueBtn.toolTip = "Click or press ⌥0 to reset speed to 1.0x"
         spdValueBtn.widthAnchor.constraint(equalToConstant: 40).isActive = true
 
         self.playPauseButton = ppBtn
@@ -236,7 +233,7 @@ final class SubtitleHUDController {
         toastHideTask = nil
 
         if !speedSlider.isTrackingDrag {
-            let clamped = min(Self.maxSpeed, max(Self.minSpeed, speed))
+            let clamped = min(ReaderSettings.maxSpeed, max(ReaderSettings.minSpeed, speed))
             speedSlider.doubleValue = clamped
             speedValueButton.title = Self.formatSpeed(speed)
             lastReportedSpeed = speed
@@ -304,11 +301,17 @@ final class SubtitleHUDController {
     // MARK: - Styling & Positioning
 
     private func buildHighlightedAttributedString(text: String, activeRange: NSRange?) -> NSAttributedString {
+        // Normalize embedded line breaks/tabs 1-to-1 in UTF-16 so KaTeX `.katex-html` vlist
+        // newlines stay on a single line in the HUD while preserving exact `activeRange` offsets.
+        let displayUnits: [UInt16] = text.utf16.map { u in
+            (u == 0x000A || u == 0x000D || u == 0x0009) ? 0x0020 : u
+        }
+        let cleanDisplay = String(utf16CodeUnits: displayUnits, count: displayUnits.count)
         let baseAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 15, weight: .regular),
             .foregroundColor: NSColor.labelColor.withAlphaComponent(0.90)
         ]
-        let attr = NSMutableAttributedString(string: text, attributes: baseAttrs)
+        let attr = NSMutableAttributedString(string: cleanDisplay, attributes: baseAttrs)
 
         if let range = activeRange,
            range.location >= 0,
@@ -365,7 +368,7 @@ final class SubtitleHUDController {
 
     private static func quantizedSpeed(from rawValue: Double) -> Double {
         let stepped = (rawValue * 20.0).rounded() / 20.0
-        return min(maxSpeed, max(minSpeed, stepped))
+        return min(ReaderSettings.maxSpeed, max(ReaderSettings.minSpeed, stepped))
     }
 
     private func snapSliderToCurrentStep() {
@@ -394,7 +397,7 @@ final class SubtitleHUDController {
     }
 
     @objc private func handleResetSpeed() {
-        let normal = 1.0
+        let normal = ReaderSettings.defaultSpeed
         speedSlider.doubleValue = normal
         speedValueButton.title = Self.formatSpeed(normal)
         lastReportedSpeed = normal

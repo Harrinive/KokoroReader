@@ -31,20 +31,21 @@ public struct ClipboardAdapter: DocumentAdapter {
         settings: ReaderSettings,
         existingFingerprint: SelectionFingerprint?
     ) -> SelectionProbeResult {
-        guard let text = captureTextViaClipboard(app: app),
-              !SentenceSegmenter.sanitizeForSpeech(text).isEmpty else {
+        guard let rawText = captureTextViaClipboard(app: app),
+              !SentenceSegmenter.sanitizeForSpeech(rawText).isEmpty else {
             return .unsupported
         }
 
         let fingerprint = SelectionFingerprint(
             appPID: app.pid,
             bundleIdentifier: app.bundleIdentifier,
-            rawText: text
+            rawText: rawText
         )
         if let existing = existingFingerprint, existing == fingerprint {
             return .unchanged
         }
 
+        let text = InlineBlockCoalescer.deduplicateCopiedKaTeXMath(rawText)
         var slices = segmenter.segment(text)
         guard !slices.isEmpty else { return .unsupported }
         let fastFirst = segmenter.refineSliceForFastStart(slices[0], in: text)

@@ -537,6 +537,125 @@ runSuite("InlineBlockCoalescer") {
         InlineBlockCoalescer.isCleanFastStartBoundary(prevText: "𝐷", prevIsMath: true, nextText: " (and thus ", nextIsMath: false),
         "Fast-start should cut cleanly right after math before parenthetical"
     )
+
+    // WebKit KaTeX duplicate MathML detection (OpenResearch / Safari / WKWebView)
+    expect(
+        InlineBlockCoalescer.isDuplicateVisualMathPrefix(
+            mathMLText: "O\n(\nn\n2\n)",
+            followingText: "O(n \n2\n ) per measurement) to get a valid noiseless reference measurement record."
+        ),
+        "Should detect WebKit KaTeX duplicate O(n^2)"
+    )
+    expect(
+        InlineBlockCoalescer.isDuplicateVisualMathPrefix(
+            mathMLText: "(\nx\nq\n,\nz\nq\n)",
+            followingText: "(x \nq\n\u{200b}\t\n ,z \nq\n\u{200b}\t\n ) per qubit—the Pauli error frame"
+        ),
+        "Should detect WebKit KaTeX duplicate (x_q, z_q)"
+    )
+    expect(
+        InlineBlockCoalescer.isDuplicateVisualMathPrefix(
+            mathMLText: "Y",
+            followingText: "Y error or certain mid-CZ Pauli faults"
+        ),
+        "Should detect single-letter inline KaTeX Y duplicate"
+    )
+    expect(
+        InlineBlockCoalescer.isDuplicateVisualMathPrefix(
+            mathMLText: "→",
+            followingText: "→ DEM (Stim): When we call"
+        ),
+        "Should detect single-operator inline KaTeX → duplicate"
+    )
+    expect(
+        InlineBlockCoalescer.isDuplicateVisualMathPrefix(
+            mathMLText: "w\ne\n=\nln\n\u{2061}\n\u{2009}\u{2063}\n(\n1\n−\np\ne\np\ne\n)",
+            followingText: "\nw \ne\n\u{200b}\t\n =ln( \np \ne\n\u{200b}\t\n \n1−p \ne\n\u{200b}\t\n \n\u{200b}\t\n )"
+        ),
+        "Should detect WebKit KaTeX display-math fraction duplicate despite vlist denominator-first order"
+    )
+    // Pure native MathML (no `.katex-html` duplicate) must NOT false-positive
+    expect(
+        !InlineBlockCoalescer.isDuplicateVisualMathPrefix(mathMLText: "a", followingText: " and b"),
+        "Pure MathML 'a' followed by ' and b' must NOT be treated as duplicate"
+    )
+    expect(
+        !InlineBlockCoalescer.isDuplicateVisualMathPrefix(mathMLText: "a", followingText: "and b"),
+        "Pure MathML 'a' followed by 'and b' (alnum continuation) must NOT be treated as duplicate"
+    )
+    expect(
+        !InlineBlockCoalescer.isDuplicateVisualMathPrefix(mathMLText: "L=La+DTLsD", followingText: " (and thus "),
+        "Chromium/pure MathML followed by prose must NOT be treated as duplicate"
+    )
+    expect(
+        !InlineBlockCoalescer.isDuplicateVisualMathPrefix(mathMLText: "𝑁", followingText: "-cell 1D realizations"),
+        "Pure MathML N followed by -cell must NOT be treated as duplicate"
+    )
+
+    // Copied KaTeX text deduplication (ClipboardAdapter path, exact OpenResearch user repro)
+    let copiedOpenResearch = """
+    One noiseless Tableau pass (TableauSimulator): Runs the noiseless circuit once using a stabilizer tableau (
+    O
+    (
+    n
+    2
+    )
+    O(n 
+    2
+     ) per measurement) to get a valid noiseless reference measurement record.
+    """
+    let dedupCopied = InlineBlockCoalescer.deduplicateCopiedKaTeXMath(copiedOpenResearch)
+    let segForKatex = SentenceSegmenter()
+    let dedupSlices = segForKatex.segment(dedupCopied)
+    expect(dedupSlices.count == 1, "Deduplicated OpenResearch copy-paste must stay 1 sentence, got \(dedupSlices.count): \(dedupSlices.map(\.spokenText))")
+    expect(
+        dedupSlices.first?.spokenText == "One noiseless Tableau pass (TableauSimulator): Runs the noiseless circuit once using a stabilizer tableau (O(n 2) per measurement) to get a valid noiseless reference measurement record.",
+        "Deduplicated OpenResearch spokenText mismatch: \(dedupSlices.first?.spokenText ?? "nil")"
+    )
+
+    // Ordinary vertical list / repeated words must NOT be mangled by KaTeX deduplication
+    let normalLines = "Yes\nYes, I agree.\nAlpha\nBeta\nGamma"
+    expect(
+        InlineBlockCoalescer.deduplicateCopiedKaTeXMath(normalLines) == normalLines,
+        "Ordinary prose lines must not be altered by KaTeX deduplicator"
+    )
+
+    // SentenceSegmenter must keep KaTeX `.katex-html` vlist formulas intact as single sentences
+    // while preserving exact UTF-16 ranges for word highlighting.
+    let katexSamples: [(raw: String, expectedSpoken: String)] = [
+        (
+            "1. One noiseless Tableau pass (TableauSimulator): Runs the noiseless circuit once using a stabilizer tableau (O(n \n2\n ) per measurement) to get a valid noiseless reference measurement record.",
+            "1. One noiseless Tableau pass (TableauSimulator): Runs the noiseless circuit once using a stabilizer tableau (O(n 2) per measurement) to get a valid noiseless reference measurement record."
+        ),
+        (
+            "Each shot is just two bits (x \nq\n\u{200b}\t\n ,z \nq\n\u{200b}\t\n ) per qubit—the Pauli error frame.",
+            "Each shot is just two bits (x q,z q) per qubit—the Pauli error frame."
+        ),
+        (
+            "1. the probability p \ne\n\u{200b}\t\n  that the mechanism fires,",
+            "1. the probability p e that the mechanism fires,"
+        ),
+        (
+            "3. whether it flips the logical observable (L \n0\n\u{200b}\t\n ).",
+            "3. whether it flips the logical observable (L 0)."
+        ),
+        (
+            "\np \nmerged\n\u{200b}\t\n =p \n1\n\u{200b}\t\n (1−p \n2\n\u{200b}\t\n )+p \n2\n\u{200b}\t\n (1−p \n1\n\u{200b}\t\n ).",
+            "p merged =p 1 (1−p 2)+p 2 (1−p 1)."
+        ),
+        (
+            "\nw \ne\n\u{200b}\t\n =ln( \np \ne\n\u{200b}\t\n \n1−p \ne\n\u{200b}\t\n \n\u{200b}\t\n )",
+            "w e =ln( p e 1−p e)"
+        )
+    ]
+    for sample in katexSamples {
+        let slices = segForKatex.segment(sample.raw)
+        expect(slices.count == 1, "Expected 1 sentence for KaTeX sample, got \(slices.count): \(slices.map(\.spokenText))")
+        if let first = slices.first {
+            expect((sample.raw as NSString).substring(with: first.utf16Range) == first.displayText, "KaTeX UTF-16 round-trip mismatch")
+            expect(first.spokenText == sample.expectedSpoken, "KaTeX spokenText mismatch:\n  got:      \(first.spokenText)\n  expected: \(sample.expectedSpoken)")
+        }
+    }
 }
 
 // MARK: - 4. ReadingEngine Serial Synthesis & Table Lookahead
@@ -1336,6 +1455,68 @@ runSuite("Continuation Generation Race & Async Capture Cancellation") {
     expect(stateAfterCancelledCapture == .idle, "Cancelling during async .capturing must stay .idle even after capture completes, got \(stateAfterCancelledCapture)")
     expect(sessionBContinuedText == "Session B valid continuation.", "Session B must cleanly play its continuation despite Session A's late in-flight fetch, got \(sessionBContinuedText ?? "nil")")
 }
+
+// MARK: - 8. Speed Adjustment & Clamping
+
+runSuite("Speed Adjustment & Clamping") {
+    expect(ReaderSettings.clampedSpeed(0.10) == ReaderSettings.minSpeed, "Below-min speed must clamp to \(ReaderSettings.minSpeed)")
+    expect(ReaderSettings.clampedSpeed(5.00) == ReaderSettings.maxSpeed, "Above-max speed must clamp to \(ReaderSettings.maxSpeed)")
+    expect(ReaderSettings.clampedSpeed(1.0 + 0.1 + 0.1 + 0.1) == 1.3, "clampedSpeed must eliminate floating-point drift at 1.3")
+
+    let doneSem = DispatchSemaphore(value: 0)
+    var steppedUp: [Double] = []
+    var ceilingValues: [Double] = []
+    var afterReset: Double = 0
+    var steppedDown: [Double] = []
+    var floorExtra: Double = 0
+    var intermediateStep: Double = 0
+
+    Task { @MainActor in
+        let engine = ReadingEngine(settings: .default, persistSettings: false)
+
+        steppedUp.append(engine.adjustSpeed(by: ReaderSettings.speedStep))
+        steppedUp.append(engine.adjustSpeed(by: ReaderSettings.speedStep))
+        steppedUp.append(engine.adjustSpeed(by: ReaderSettings.speedStep))
+
+        // Step repeatedly up to max ceiling
+        for _ in 0..<15 {
+            _ = engine.adjustSpeed(by: ReaderSettings.speedStep)
+        }
+        ceilingValues.append(engine.settings.speed)
+        ceilingValues.append(engine.adjustSpeed(by: ReaderSettings.speedStep))
+
+        afterReset = engine.resetSpeed()
+
+        steppedDown.append(engine.adjustSpeed(by: -ReaderSettings.speedStep))
+        steppedDown.append(engine.adjustSpeed(by: -ReaderSettings.speedStep))
+        steppedDown.append(engine.adjustSpeed(by: -ReaderSettings.speedStep))
+        floorExtra = engine.adjustSpeed(by: -ReaderSettings.speedStep)
+
+        var customSettings = ReaderSettings.default
+        customSettings.speed = 1.05
+        let sliderEngine = ReadingEngine(settings: customSettings, persistSettings: false)
+        intermediateStep = sliderEngine.adjustSpeed(by: ReaderSettings.speedStep)
+
+        doneSem.signal()
+    }
+
+    let deadline = Date().addingTimeInterval(3.0)
+    while doneSem.wait(timeout: .now()) == .timedOut && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+
+    expect(steppedUp == [1.1, 1.2, 1.3], "Expected [1.1, 1.2, 1.3] stepping up from 1.0, got \(steppedUp)")
+    expect(ceilingValues == [2.25, 2.25], "Expected ceiling clamp at [2.25, 2.25], got \(ceilingValues)")
+    expect(afterReset == 1.0, "Expected resetSpeed() -> 1.0, got \(afterReset)")
+    expect(steppedDown == [0.9, 0.8, 0.75], "Expected [0.9, 0.8, 0.75] stepping down from 1.0, got \(steppedDown)")
+    expect(floorExtra == 0.75, "Expected extra decrement below min to stay at 0.75, got \(floorExtra)")
+    expect(intermediateStep == 1.15, "Expected 1.05 + 0.10 -> 1.15, got \(intermediateStep)")
+}
+
+// MARK: - 9. Cross-Platform AX Stream Simulations (WebKit, Chromium/Electron, Gecko) & Optional Live TTS
+
+let runLiveTTS = CommandLine.arguments.contains("--live-tts")
+runPlatformSimulationSuites(liveTTS: runLiveTTS)
 
 print("\nSummary: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)

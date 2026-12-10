@@ -55,7 +55,15 @@ public struct SentenceSegmenter: Sendable {
         }
         // Collapse internal newlines/tabs into single spaces for natural prosody
         let components = s.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
-        return components.joined(separator: " ")
+        s = components.joined(separator: " ")
+        // Tidy stray spaces before closing/attaching punctuation left by KaTeX `.vlist-t` layout
+        // (e.g. "O(n 2 )" -> "O(n 2)", "(x q ,z q )" -> "(x q,z q)")
+        s = s.replacingOccurrences(of: " )", with: ")")
+        s = s.replacingOccurrences(of: " ]", with: "]")
+        s = s.replacingOccurrences(of: " }", with: "}")
+        s = s.replacingOccurrences(of: " ,", with: ",")
+        s = s.replacingOccurrences(of: " ;", with: ";")
+        return s
     }
 
     /// Fold Unicode Mathematical Alphanumeric Symbols (`U+1D400...U+1D7FF`, e.g. `𝑁`, `𝐿`, `𝛼`, `𝜋`)
@@ -192,21 +200,18 @@ public struct SentenceSegmenter: Sendable {
 
                 // Always split on blank lines (\n\n).
                 // On a single \n, keep lines joined when it looks like a soft PDF/column line wrap
-                // (e.g. trailing hyphen "supercon-\nducting" or mid-sentence wrap into a lowercase word).
+                // (e.g. trailing hyphen "supercon-\nducting" or mid-sentence wrap into a lowercase word)
+                // or a KaTeX `.katex-html` CSS vlist sub/superscript break (e.g. "O(n \n2\n )").
                 let shouldBreak: Bool
                 if newlineCount >= 2 {
                     shouldBreak = true
                 } else {
-                    let prevTrimmed = text[start..<breakStart].trimmingCharacters(in: .whitespaces)
-                    let nextTrimmed = text[idx..<text.endIndex].trimmingCharacters(in: .whitespaces)
-                    let endsWithHyphen = prevTrimmed.hasSuffix("-")
-                    let endsWithTerminal: Bool = {
-                        guard let last = prevTrimmed.last else { return true }
-                        return ".!?:;\"')]}".contains(last)
-                    }()
-                    let nextStartsLower = nextTrimmed.first?.isLowercase ?? false
-                    let isSoftWrap = endsWithHyphen || (!endsWithTerminal && nextStartsLower)
-                    shouldBreak = !isSoftWrap
+                    shouldBreak = !isSoftOrInlineMathLineBreak(
+                        in: text,
+                        lineStart: start,
+                        breakStart: breakStart,
+                        afterBreak: idx
+                    )
                 }
 
                 if shouldBreak {
@@ -225,14 +230,119 @@ public struct SentenceSegmenter: Sendable {
         return ranges
     }
 
-    private func splitParagraphIntoSentences(_ text: String, within bounds: Range<String.Index>) -> [Range<String.Index>] {
-        let tokenizer = NLTokenizer(unit: .sentence)
-        tokenizer.string = text
+    private func isSoftOrInlineMathLineBreak(
+        in text: String,
+        lineStart: String.Index,
+        breakStart: String.Index,
+        afterBreak: String.Index
+    ) -> Bool {
+        let rawBefore = text[lineStart..<breakStart]
+        let prevTrimmed = rawBefore.trimmingCharacters(in: .whitespaces)
+        let nextLineEnd = text[afterBreak...].firstIndex(where: { $0 == "\n" || $0 == "\r" }) ?? text.endIndex
+        let rawNextLine = text[afterBreak..<nextLineEnd]
+        let nextTrimmed = rawNextLine.trimmingCharacters(in: .whitespaces)
 
-        var raw: [Range<String.Index>] = []
-        tokenizer.enumerateTokens(in: bounds) { tokenRange, _ in
-            raw.append(tokenRange)
+        if prevTrimmed.hasSuffix("-") {
             return true
+        }
+
+        // KaTeX `.katex-html` `.vlist-t` table-cell struts use `\u{200B}` / `\t` around sub/superscripts.
+        // Note: macOS Foundation's `.whitespacesAndNewlines` includes both `\t` and `\u{200B}`, so
+        // strip only space/CR/LF/NBSP here to keep `\u{200B}` and `\t` visible.
+        let spaceAndNewline = CharacterSet(charactersIn: " \n\r\u{00A0}")
+        let prevKeepingStrut = rawBefore.trimmingCharacters(in: spaceAndNewline)
+        if let last = prevKeepingStrut.unicodeScalars.last, last == "\u{200B}" || last == "\t" {
+            return true
+        }
+        let nextNoHoriz = rawNextLine.trimmingCharacters(in: CharacterSet(charactersIn: " \u{00A0}"))
+        if let first = nextNoHoriz.unicodeScalars.first, first == "\u{200B}" || first == "\t" {
+            return true
+        }
+        if nextLineEnd < text.endIndex {
+            var afterNextNL = nextLineEnd
+            while afterNextNL < text.endIndex && (text[afterNextNL] == "\n" || text[afterNextNL] == "\r") {
+                afterNextNL = text.index(after: afterNextNL)
+            }
+            if afterNextNL < text.endIndex {
+                let followingNoHoriz = text[afterNextNL...].trimmingCharacters(in: CharacterSet(charactersIn: " \u{00A0}"))
+                if let first = followingNoHoriz.unicodeScalars.first, first == "\u{200B}" || first == "\t" {
+                    return true
+                }
+            }
+        }
+
+        // Attaching closing punctuation or math operators never begin a new prose paragraph.
+        if let first = nextTrimmed.first, ")]},;:=+−×÷→←↔".contains(first) {
+            return true
+        }
+
+        let endsWithTerminal: Bool = {
+            guard let last = prevTrimmed.last else { return true }
+            return ".!?:;\"')]}".contains(last)
+        }()
+        if !endsWithTerminal, let first = nextTrimmed.first, first.isLowercase {
+            return true
+        }
+
+        // KaTeX superscripts without a `\u{200B}\t` strut (e.g. `"O(n \n2\n ) per measurement)"`):
+        // a trailing space before `\n`, followed by a short no-space math token and another `\n`
+        // into closing punctuation, math operator, or lowercase continuation.
+        if !endsWithTerminal,
+           rawBefore.last == " ",
+           !nextTrimmed.isEmpty,
+           nextTrimmed.count <= 12,
+           !nextTrimmed.contains(where: \.isWhitespace),
+           nextLineEnd < text.endIndex {
+            var afterNextNL = nextLineEnd
+            var nlCount = 0
+            while afterNextNL < text.endIndex && (text[afterNextNL] == "\n" || text[afterNextNL] == "\r") {
+                if text[afterNextNL] == "\n" { nlCount += 1 }
+                afterNextNL = text.index(after: afterNextNL)
+            }
+            if nlCount == 1 && afterNextNL < text.endIndex {
+                let tailTrimmed = text[afterNextNL...].trimmingCharacters(in: CharacterSet(charactersIn: " \u{00A0}"))
+                if let tailFirst = tailTrimmed.first,
+                   tailFirst.isLowercase || ")]}.,;:=+−×÷→←↔\u{200B}\t".contains(tailFirst) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    private func splitParagraphIntoSentences(_ text: String, within bounds: Range<String.Index>) -> [Range<String.Index>] {
+        var raw: [Range<String.Index>] = []
+
+        // Any `\n`, `\r`, `\t`, or `\u{200B}` still inside `bounds` was already classified as an
+        // internal soft-wrap or KaTeX inline-math break by `splitByNewlines`. Replace those
+        // single-UTF16-unit scalars 1-to-1 with `" "` when feeding `NLTokenizer` so it does not
+        // shatter formulas like `"O(n \n2\n ) per measurement"` while keeping exact UTF-16 offsets.
+        let sub = String(text[bounds])
+        let needsFlatten = sub.utf16.contains { $0 == 0x000A || $0 == 0x000D || $0 == 0x0009 || $0 == 0x200B }
+        if needsFlatten {
+            let units: [UInt16] = sub.utf16.map { u in
+                (u == 0x000A || u == 0x000D || u == 0x0009 || u == 0x200B) ? 0x0020 : u
+            }
+            let flat = String(utf16CodeUnits: units, count: units.count)
+            let baseUTF16 = NSRange(bounds, in: text).location
+            let tokenizer = NLTokenizer(unit: .sentence)
+            tokenizer.string = flat
+            tokenizer.enumerateTokens(in: flat.startIndex..<flat.endIndex) { tokenRange, _ in
+                let localNS = NSRange(tokenRange, in: flat)
+                let globalNS = NSRange(location: baseUTF16 + localNS.location, length: localNS.length)
+                if let mapped = Range(globalNS, in: text) {
+                    raw.append(mapped)
+                }
+                return true
+            }
+        } else {
+            let tokenizer = NLTokenizer(unit: .sentence)
+            tokenizer.string = text
+            tokenizer.enumerateTokens(in: bounds) { tokenRange, _ in
+                raw.append(tokenRange)
+                return true
+            }
         }
         if raw.isEmpty {
             return [bounds]
@@ -308,6 +418,14 @@ public struct SentenceSegmenter: Sendable {
         let lowerToken = lastToken.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "(\"'["))
 
         if Self.nonBreakingAbbreviations.contains(lowerToken) {
+            return true
+        }
+
+        // Ordered list prefix like "1." or "12." at the start of a list item
+        if prevTrimmed.count >= 2 && prevTrimmed.count <= 4,
+           prevTrimmed.hasSuffix("."),
+           prevTrimmed.dropLast().allSatisfy(\.isASCII),
+           prevTrimmed.dropLast().allSatisfy(\.isNumber) {
             return true
         }
 

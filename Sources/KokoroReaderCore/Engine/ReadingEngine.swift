@@ -13,6 +13,7 @@ public final class ReadingEngine {
     private let ttsProvider: TTSProvider
     private let audioPlayer: PCMAudioPlayer
     private let wordAligner: WordAligner
+    private let persistSettings: Bool
 
     private var observers: [(UUID, SnapshotObserver)] = []
 
@@ -66,12 +67,14 @@ public final class ReadingEngine {
         captureManager: CaptureManager = CaptureManager(),
         ttsProvider: TTSProvider? = nil,
         audioPlayer: PCMAudioPlayer? = nil,
-        wordAligner: WordAligner = WordAligner()
+        wordAligner: WordAligner = WordAligner(),
+        persistSettings: Bool = true
     ) {
         self.settings = settings
         self.captureManager = captureManager
         self.audioPlayer = audioPlayer ?? PCMAudioPlayer()
         self.wordAligner = wordAligner
+        self.persistSettings = persistSettings
         if let provider = ttsProvider {
             self.ttsProvider = provider
         } else {
@@ -114,7 +117,9 @@ public final class ReadingEngine {
         let oldSpeed = settings.speed
         let oldBaseURL = settings.baseURL
         transform(&settings)
-        settings.save()
+        if persistSettings {
+            settings.save()
+        }
 
         if settings.baseURL != oldBaseURL {
             baseURLBox?.value = settings.baseURL
@@ -142,6 +147,26 @@ public final class ReadingEngine {
             }
         }
         emitSnapshot()
+    }
+
+    /// Adjusts reading speed by `delta`, clamped to `[ReaderSettings.minSpeed, ReaderSettings.maxSpeed]`.
+    @discardableResult
+    public func adjustSpeed(by delta: Double) -> Double {
+        let target = ReaderSettings.clampedSpeed(settings.speed + delta)
+        if abs(target - settings.speed) >= 0.001 {
+            updateSettings { $0.speed = target }
+        }
+        return settings.speed
+    }
+
+    /// Resets reading speed to `ReaderSettings.defaultSpeed` (`1.00x`).
+    @discardableResult
+    public func resetSpeed() -> Double {
+        let target = ReaderSettings.defaultSpeed
+        if abs(target - settings.speed) >= 0.001 {
+            updateSettings { $0.speed = target }
+        }
+        return settings.speed
     }
 
     public func checkTTSHealth() async -> Bool {

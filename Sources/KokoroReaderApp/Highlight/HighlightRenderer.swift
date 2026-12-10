@@ -7,6 +7,7 @@ import KokoroReaderCore
 final class DualTrackHighlightCoordinator {
     private let overlayController: OverlayHighlightController
     let hudController: SubtitleHUDController
+    private let speedToastController: SpeedToastController
     private weak var engine: ReadingEngine?
 
     private var lastSnapshot: PlaybackSnapshot?
@@ -27,6 +28,7 @@ final class DualTrackHighlightCoordinator {
         self.engine = engine
         self.overlayController = OverlayHighlightController()
         self.hudController = SubtitleHUDController()
+        self.speedToastController = SpeedToastController()
 
         wireHUDActions()
         installDriftGuards()
@@ -51,6 +53,7 @@ final class DualTrackHighlightCoordinator {
             isHUDDismissedForSession = false
             forceShowHUDForSession = false
             overlayController.clear()
+            speedToastController.hide()
             if case .error(let msg) = snapshot.state {
                 hudController.showTransientStatus(msg)
             } else if let reason = snapshot.stopReason, !reason.isEmpty {
@@ -86,6 +89,7 @@ final class DualTrackHighlightCoordinator {
         if mode == .off {
             overlayController.clear()
             if forceShowHUDForSession && !isHUDDismissedForSession {
+                speedToastController.hide()
                 hudController.show(snapshot: snapshot, speed: engine.settings.speed)
             } else {
                 hudController.hide()
@@ -113,6 +117,7 @@ final class DualTrackHighlightCoordinator {
             if hasOverlay {
                 overlayController.update(geometry: overlayGeometry)
                 if forceShowHUDForSession && !isHUDDismissedForSession {
+                    speedToastController.hide()
                     hudController.show(snapshot: snapshot, speed: engine.settings.speed)
                 } else {
                     hudController.hide()
@@ -150,10 +155,19 @@ final class DualTrackHighlightCoordinator {
         }
     }
 
+    func showSpeedFeedback(speed: Double, hint: String? = nil) {
+        if isHUDVisible {
+            speedToastController.hide()
+            return
+        }
+        speedToastController.show(speed: speed, hint: hint)
+    }
+
     private func showHUDIfAllowed(snapshot: PlaybackSnapshot, speed: Double) {
         if isHUDDismissedForSession {
             hudController.hide()
         } else {
+            speedToastController.hide()
             hudController.show(snapshot: snapshot, speed: speed)
         }
     }

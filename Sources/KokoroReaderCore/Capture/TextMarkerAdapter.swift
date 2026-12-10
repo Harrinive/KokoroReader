@@ -2,7 +2,7 @@ import Foundation
 import ApplicationServices
 
 /// Primary adapter for Safari, Chrome, Arc, Edge, Slack, VS Code (Antigravity / Claude Code webviews),
-/// Zotero / Firefox, and any macOS app exposing `AXSelectedTextMarkerRange`.
+/// OpenResearch, Zotero / Firefox, and any macOS app exposing `AXSelectedTextMarkerRange`.
 public struct TextMarkerAdapter: DocumentAdapter {
     public let name = "TextMarkerAdapter"
     public let priority = 50
@@ -80,38 +80,130 @@ public struct TextMarkerAdapter: DocumentAdapter {
         }
 
         let capabilities = TextMarkerCapabilities.detect(for: target)
+        let rawStart = AXTextMarkerBox(AXTextMarkerRangeCopyStartMarker(markerRange))
+        let rawEnd = AXTextMarkerBox(AXTextMarkerRangeCopyEndMarker(markerRange))
 
-        // Normalize start/end marker order (Chromium/Gecko can reverse start/end when dragging bottom-to-top)
-        let (orderedStart, orderedEnd) = normalizeMarkerOrder(
-            target: target,
-            markerRange: markerRange,
-            selectionText: rawSelection,
+        let preliminaryBackend = LiveAXTextMarkerBackend(
+            targetElement: target,
+            appPID: app.pid,
+            viewportElement: nil,
             capabilities: capabilities
         )
-
-        let originProbe = capabilities.isGeckoStyle
-            ? TextMarkerOps.probeMarker(in: target, stepBase: orderedStart, stepEnd: orderedEnd, capabilities: capabilities)
-            : orderedStart
-        let originChain: [(element: AXUIElement, descriptor: AXNodeDescriptor)]
-        if let startNode = AXHelpers.asElement(
-            AXHelpers.copyParamAttr(target, "AXUIElementForTextMarker", param: originProbe)
-        ) {
-            originChain = AXHelpers.ancestorChain(for: startNode, maxDepth: 32)
+        let (orderedStart, orderedEnd) = normalizeMarkerOrder(
+            backend: preliminaryBackend,
+            rawStart: rawStart,
+            rawEnd: rawEnd,
+            selectionText: rawSelection
+        )
+        let originProbe = TextMarkerOps.probeMarker(
+            in: preliminaryBackend,
+            stepBase: orderedStart,
+            stepEnd: orderedEnd
+        )
+        let originChain: [(element: AXElementBox, descriptor: AXNodeDescriptor)]
+        if let startNode = preliminaryBackend.element(for: originProbe) {
+            originChain = preliminaryBackend.ancestorChain(for: startNode, maxDepth: 32)
         } else {
             originChain = []
         }
-        let originAncestors = originChain.map(\.descriptor)
         let viewportElement = originChain.first {
             $0.descriptor.domIdentifier.lowercased() == "llm-chat-box"
-        }?.element
+        }?.element.raw
+
+        let backend = LiveAXTextMarkerBackend(
+            targetElement: target,
+            appPID: app.pid,
+            viewportElement: viewportElement,
+            capabilities: capabilities
+        )
+
+        let targetRole = AXHelpers.stringAttr(target, kAXRoleAttribute) ?? "?"
+        return buildSessionFromSelection(
+            backend: backend,
+            app: app,
+            orderedStart: orderedStart,
+            orderedEnd: orderedEnd,
+            rawSelection: rawSelection,
+            originChain: originChain,
+            fingerprint: fingerprint,
+            settings: settings,
+            targetSource: targetSource,
+            targetRole: targetRole
+        )
+    }
+
+    /// Capture a `DocumentSession` directly from any `TextMarkerBackend` (used by cross-platform
+    /// unit tests to replay recorded WebKit, Chromium, and Gecko AX marker streams end-to-end).
+    public func probeSession<B: TextMarkerBackend>(
+        backend: B,
+        app: CapturedAppInfo,
+        settings: ReaderSettings,
+        existingFingerprint: SelectionFingerprint? = nil
+    ) -> SelectionProbeResult {
+        guard let sel = backend.selectedRange() else {
+            return backend.startMarker() != nil ? .confirmedEmpty : .unsupported
+        }
+        guard let rawSelection = backend.string(from: sel.start, to: sel.end),
+              !SentenceSegmenter.sanitizeForSpeech(rawSelection).isEmpty else {
+            return .confirmedEmpty
+        }
+
+        let fingerprint = SelectionFingerprint(
+            appPID: app.pid,
+            bundleIdentifier: app.bundleIdentifier,
+            rawText: rawSelection
+        )
+        if let existing = existingFingerprint, existing == fingerprint {
+            return .unchanged
+        }
+
+        let (orderedStart, orderedEnd) = normalizeMarkerOrder(
+            backend: backend,
+            rawStart: sel.start,
+            rawEnd: sel.end,
+            selectionText: rawSelection
+        )
+        let originProbe = TextMarkerOps.probeMarker(in: backend, stepBase: orderedStart, stepEnd: orderedEnd)
+        let originChain: [(element: B.Element, descriptor: AXNodeDescriptor)]
+        if let startNode = backend.element(for: originProbe) {
+            originChain = backend.ancestorChain(for: startNode, maxDepth: 32)
+        } else {
+            originChain = []
+        }
+
+        return buildSessionFromSelection(
+            backend: backend,
+            app: app,
+            orderedStart: orderedStart,
+            orderedEnd: orderedEnd,
+            rawSelection: rawSelection,
+            originChain: originChain,
+            fingerprint: fingerprint,
+            settings: settings,
+            targetSource: "backend",
+            targetRole: "AXWebArea"
+        )
+    }
+
+    private func buildSessionFromSelection<B: TextMarkerBackend>(
+        backend: B,
+        app: CapturedAppInfo,
+        orderedStart: B.Marker,
+        orderedEnd: B.Marker,
+        rawSelection: String,
+        originChain: [(element: B.Element, descriptor: AXNodeDescriptor)],
+        fingerprint: SelectionFingerprint,
+        settings: ReaderSettings,
+        targetSource: String,
+        targetRole: String
+    ) -> SelectionProbeResult {
+        let originAncestors = originChain.map(\.descriptor)
 
         // Expand partial sentence selection outward to full enclosing sentence(s) via enclosing paragraph(s).
         // If `autoContinue` is enabled, we also keep the remaining sentences of the enclosing paragraph
         // seamlessly queued and set the continuation cursor cleanly at the end of that paragraph.
         let (sentences, sessionEndMarker, lastRawFragmentText) = buildExpandedInitialSentences(
-            target: target,
-            capabilities: capabilities,
-            viewportElement: viewportElement,
+            backend: backend,
             app: app,
             orderedStart: orderedStart,
             orderedEnd: orderedEnd,
@@ -121,14 +213,11 @@ public struct TextMarkerAdapter: DocumentAdapter {
         )
         guard !sentences.isEmpty else { return .confirmedEmpty }
 
-        let targetRole = AXHelpers.stringAttr(target, kAXRoleAttribute) ?? "?"
-        AXHelpers.diagLog("[TextMarkerAdapter] captured via \(targetSource) role=\(targetRole) gecko=\(capabilities.isGeckoStyle) selLen=\(rawSelection.count) initialSentences=\(sentences.count)")
+        AXHelpers.diagLog("[TextMarkerAdapter] captured via \(targetSource) role=\(targetRole) gecko=\(backend.capabilities.isGeckoStyle) selLen=\(rawSelection.count) initialSentences=\(sentences.count)")
 
         let session = TextMarkerSession(
             appInfo: app,
-            targetElement: target,
-            capabilities: capabilities,
-            viewportElement: viewportElement,
+            backend: backend,
             initialSentences: sentences,
             selectionFingerprint: fingerprint,
             endMarker: sessionEndMarker,
@@ -144,71 +233,43 @@ public struct TextMarkerAdapter: DocumentAdapter {
 
     /// Snap a potentially partial user selection to full sentence boundaries (start of first touched
     /// sentence -> end of last touched sentence, or end of enclosing paragraph when auto-continuing).
-    private func buildExpandedInitialSentences(
-        target: AXUIElement,
-        capabilities: TextMarkerCapabilities,
-        viewportElement: AXUIElement?,
+    private func buildExpandedInitialSentences<B: TextMarkerBackend>(
+        backend: B,
         app: CapturedAppInfo,
-        orderedStart: AXTextMarker,
-        orderedEnd: AXTextMarker,
+        orderedStart: B.Marker,
+        orderedEnd: B.Marker,
         rawSelection: String,
-        originChain: [(element: AXUIElement, descriptor: AXNodeDescriptor)],
+        originChain: [(element: B.Element, descriptor: AXNodeDescriptor)],
         settings: ReaderSettings
-    ) -> ([SentenceUnit], AXTextMarker, String?) {
-        let appPID = app.pid
-        let startParaMarker: AXTextMarker? = {
-            if let r = AXHelpers.asTextMarkerRange(
-                AXHelpers.copyParamAttr(target, "AXParagraphTextMarkerRangeForTextMarker", param: orderedStart)
-            ) {
-                return AXTextMarkerRangeCopyStartMarker(r)
-            }
-            return nil
-        }()
+    ) -> ([SentenceUnit], B.Marker, String?) {
+        let startParaMarker: B.Marker? = backend.paragraphRange(for: orderedStart).1?.start
 
-        // Step `endParaQueryMarker` back 1 char inside `[orderedStart, orderedEnd)` when:
-        // - on Gecko (where calling `AXParagraphTextMarkerRangeForTextMarker` at a paragraph's end
-        //   boundary returns the *following* paragraph), OR
-        // - on Chromium/WebKit when the selection ends with a trailing newline (e.g. triple-click),
-        //   so `orderedEnd` sitting at offset 0 of the next block doesn't pull in a following code block/chrome.
-        let endsWithNewline = rawSelection.last.map { $0 == "\n" || $0 == "\r" } ?? false
-        let shouldStepBackEnd = capabilities.isGeckoStyle || endsWithNewline
-        let endParaQueryMarker: AXTextMarker = {
-            guard shouldStepBackEnd,
-                  TextMarkerOps.isMarkerStrictlyAfter(orderedEnd, orderedStart, on: target, capabilities: capabilities),
-                  let prev = AXHelpers.asTextMarker(
-                      AXHelpers.copyParamAttr(target, "AXPreviousTextMarkerForTextMarker", param: orderedEnd)
-                  ),
-                  !CFEqual(prev, orderedEnd),
-                  TextMarkerOps.isMarkerAtOrBefore(orderedStart, prev, on: target, capabilities: capabilities) else {
+        // Step `endParaQueryMarker` back 1 char inside `[orderedStart, orderedEnd)` because
+        // `orderedEnd` is an exclusive boundary: when a selection ends flush with a paragraph's end
+        // (or ends with a trailing newline like triple-click, or on Gecko), querying
+        // `AXParagraphTextMarkerRangeForTextMarker` at `orderedEnd` can return the *following* block.
+        let endParaQueryMarker: B.Marker = {
+            guard TextMarkerOps.isMarkerStrictlyAfter(orderedEnd, orderedStart, on: backend),
+                  let prev = backend.previousChar(from: orderedEnd),
+                  prev != orderedEnd,
+                  TextMarkerOps.isMarkerAtOrBefore(orderedStart, prev, on: backend) else {
                 return orderedEnd
             }
             return prev
         }()
 
-        let endParaMarker: AXTextMarker? = {
-            if let r = AXHelpers.asTextMarkerRange(
-                AXHelpers.copyParamAttr(target, "AXParagraphTextMarkerRangeForTextMarker", param: endParaQueryMarker)
-            ) {
-                return AXTextMarkerRangeCopyEndMarker(r)
-            }
-            return nil
-        }()
+        let endParaMarker: B.Marker? = backend.paragraphRange(for: endParaQueryMarker).1?.end
 
         if let pStart = startParaMarker,
            let pEnd = endParaMarker,
-           TextMarkerOps.isMarkerStrictlyAfter(pEnd, pStart, on: target, capabilities: capabilities) {
-            let expandedRange = AXTextMarkerRangeCreate(kCFAllocatorDefault, pStart, pEnd)
-            if let rawExpandedText = AXHelpers.copyParamAttr(
-                target,
-                "AXStringForTextMarkerRange",
-                param: expandedRange
-            ) as? String,
+           TextMarkerOps.isMarkerStrictlyAfter(pEnd, pStart, on: backend) {
+            if let rawExpandedText = backend.string(from: pStart, to: pEnd),
                !rawExpandedText.isEmpty,
                rawExpandedText.utf16.count <= 12_000,
                expandedTextContainsSelection(rawExpandedText, rawSelection: rawSelection) {
                 let originAncestors = originChain.map(\.descriptor)
                 let initialIsMath = InlineBlockCoalescer.isMathFragment(text: rawExpandedText, ancestors: originAncestors)
-                var fragments: [InlineBlockFragment] = [
+                var fragments: [InlineBlockFragment<B.Marker>] = [
                     InlineBlockFragment(
                         startMarker: pStart,
                         endMarker: pEnd,
@@ -220,20 +281,38 @@ public struct TextMarkerAdapter: DocumentAdapter {
                 var expandedText = rawExpandedText
                 var finalEndMarker = pEnd
                 var lastRawFragment = rawExpandedText
+                var deduplicatedSelStartUTF16: Int? = nil
 
-                if !InlineBlockCoalescer.endsWithParagraphBreak(rawExpandedText),
-                   !InlineBlockCoalescer.endsWithSentenceTerminal(rawExpandedText) {
-                    let endChain: [(element: AXUIElement, descriptor: AXNodeDescriptor)]
+                // WebKit KaTeX (OpenResearch, Safari, WKWebView): if the expanded initial range
+                // starts inside or spans one or more duplicate `AXDocumentMath` (`.katex-mathml`)
+                // blocks followed immediately by their `.katex-html` copy, drop the MathML copies
+                // up front while keeping exact per-fragment marker ranges for word highlighting.
+                if let dedup = deduplicateInitialWebKitMathRange(
+                    backend: backend,
+                    pStart: pStart,
+                    pEnd: pEnd,
+                    rawExpandedText: rawExpandedText,
+                    orderedStart: orderedStart,
+                    originChain: originChain
+                ) {
+                    fragments = dedup.fragments
+                    expandedText = dedup.combinedText
+                    finalEndMarker = dedup.endMarker
+                    lastRawFragment = dedup.lastRawText
+                    deduplicatedSelStartUTF16 = dedup.selStartUTF16
+                }
+
+                if !InlineBlockCoalescer.endsWithParagraphBreak(lastRawFragment),
+                   !InlineBlockCoalescer.endsWithSentenceTerminal(lastRawFragment) {
+                    let lastFrag = fragments.last!
+                    let endChain: [(element: B.Element, descriptor: AXNodeDescriptor)]
                     let endProbe = TextMarkerOps.probeMarker(
-                        in: target,
-                        stepBase: pStart,
-                        stepEnd: pEnd,
-                        capabilities: capabilities
+                        in: backend,
+                        stepBase: lastFrag.startMarker,
+                        stepEnd: finalEndMarker
                     )
-                    if let endNode = AXHelpers.asElement(
-                        AXHelpers.copyParamAttr(target, "AXUIElementForTextMarker", param: endProbe)
-                    ) {
-                        endChain = AXHelpers.ancestorChain(for: endNode, maxDepth: 32)
+                    if let endNode = backend.element(for: endProbe) {
+                        endChain = backend.ancestorChain(for: endNode, maxDepth: 32)
                     } else {
                         endChain = originChain
                     }
@@ -242,12 +321,11 @@ public struct TextMarkerAdapter: DocumentAdapter {
 
                     if let blockEl = blockEl {
                         let coalesced = InlineBlockCoalescer.coalesceFollowingInlineFragments(
-                            target: target,
-                            capabilities: capabilities,
-                            initialStart: pStart,
-                            initialEnd: pEnd,
-                            initialText: rawExpandedText,
-                            initialIsMath: initialIsMath || InlineBlockCoalescer.isMathFragment(text: rawExpandedText, ancestors: endAncestors),
+                            backend: backend,
+                            initialStart: lastFrag.startMarker,
+                            initialEnd: finalEndMarker,
+                            initialText: lastFrag.rawText,
+                            initialIsMath: lastFrag.isMath || InlineBlockCoalescer.isMathFragment(text: lastFrag.rawText, ancestors: endAncestors),
                             originBlock: blockEl,
                             originAncestors: originAncestors,
                             appInfo: app,
@@ -260,40 +338,77 @@ public struct TextMarkerAdapter: DocumentAdapter {
                             onConsumeRaw: nil
                         )
                         if coalesced.fragments.count > 1 {
-                            fragments = coalesced.fragments
-                            expandedText = coalesced.combinedText
+                            if fragments.count == 1 {
+                                fragments = coalesced.fragments
+                                expandedText = coalesced.combinedText
+                            } else {
+                                let prefixPieces = fragments.dropLast().map {
+                                    InlineBlockCoalescer.Piece(text: $0.rawText, isMath: $0.isMath, hadGapWhitespace: false)
+                                }
+                                let suffixPieces = coalesced.fragments.map {
+                                    InlineBlockCoalescer.Piece(text: $0.rawText, isMath: $0.isMath, hadGapWhitespace: false)
+                                }
+                                let joined = InlineBlockCoalescer.join(prefixPieces + suffixPieces)
+                                var combinedFrags: [InlineBlockFragment<B.Marker>] = []
+                                let prefixCount = fragments.count - 1
+                                combinedFrags.reserveCapacity(prefixCount + coalesced.fragments.count)
+                                for i in 0..<prefixCount {
+                                    let f = fragments[i]
+                                    combinedFrags.append(InlineBlockFragment(
+                                        startMarker: f.startMarker,
+                                        endMarker: f.endMarker,
+                                        rawText: f.rawText,
+                                        utf16Offset: joined.offsets[i],
+                                        isMath: f.isMath
+                                    ))
+                                }
+                                for (j, f) in coalesced.fragments.enumerated() {
+                                    combinedFrags.append(InlineBlockFragment(
+                                        startMarker: f.startMarker,
+                                        endMarker: f.endMarker,
+                                        rawText: f.rawText,
+                                        utf16Offset: joined.offsets[prefixCount + j],
+                                        isMath: f.isMath
+                                    ))
+                                }
+                                fragments = combinedFrags
+                                expandedText = joined.combined
+                            }
                             finalEndMarker = coalesced.endMarker
                             lastRawFragment = coalesced.lastRawText
+                        } else if coalesced.endMarker != finalEndMarker {
+                            finalEndMarker = coalesced.endMarker
                         }
                     }
                 }
 
                 // Never pass a reversed `(pStart, orderedStart)` range to Gecko, which scans forward to EOF.
-                let startAtOrBeforePara = TextMarkerOps.isMarkerAtOrBefore(
-                    orderedStart,
-                    pStart,
-                    on: target,
-                    capabilities: capabilities
-                )
                 var selStartUTF16: Int
-                if startAtOrBeforePara {
-                    selStartUTF16 = 0
+                if let computedStart = deduplicatedSelStartUTF16 {
+                    selStartUTF16 = computedStart
                 } else {
-                    let prefixRange = AXTextMarkerRangeCreate(kCFAllocatorDefault, pStart, orderedStart)
-                    let prefixText = (AXHelpers.copyParamAttr(
-                        target,
-                        "AXStringForTextMarkerRange",
-                        param: prefixRange
-                    ) as? String) ?? ""
-                    selStartUTF16 = prefixText.utf16.count
-                    if selStartUTF16 == 0 && !CFEqual(pStart, orderedStart) {
-                        let found = (expandedText as NSString).range(of: rawSelection)
-                        if found.location != NSNotFound {
-                            selStartUTF16 = found.location
+                    let startAtOrBeforePara = TextMarkerOps.isMarkerAtOrBefore(
+                        orderedStart,
+                        pStart,
+                        on: backend
+                    )
+                    if startAtOrBeforePara {
+                        selStartUTF16 = 0
+                    } else {
+                        let prefixText = backend.string(from: pStart, to: orderedStart) ?? ""
+                        selStartUTF16 = prefixText.utf16.count
+                        if selStartUTF16 == 0 && pStart != orderedStart {
+                            let found = (expandedText as NSString).range(of: rawSelection)
+                            if found.location != NSNotFound {
+                                selStartUTF16 = found.location
+                            }
                         }
                     }
                 }
-                let selEndUTF16 = min(expandedText.utf16.count, selStartUTF16 + max(1, rawSelection.utf16.count))
+                let effectiveSelectionLen = deduplicatedSelStartUTF16 != nil
+                    ? InlineBlockCoalescer.deduplicateCopiedKaTeXMath(rawSelection).utf16.count
+                    : rawSelection.utf16.count
+                let selEndUTF16 = min(expandedText.utf16.count, selStartUTF16 + max(1, effectiveSelectionLen))
 
                 let slices = segmenter.segment(expandedText)
                 if !slices.isEmpty {
@@ -316,10 +431,7 @@ public struct TextMarkerAdapter: DocumentAdapter {
                     }
 
                     let selectedUnits = TextMarkerAnchor.buildSentences(
-                        target: target,
-                        capabilities: capabilities,
-                        viewportElement: viewportElement,
-                        appPID: appPID,
+                        backend: backend,
                         fragments: fragments,
                         blockText: expandedText,
                         entries: selectedEntries,
@@ -341,10 +453,7 @@ public struct TextMarkerAdapter: DocumentAdapter {
             }
         }
         let fallback = TextMarkerAnchor.buildSentences(
-            target: target,
-            capabilities: capabilities,
-            viewportElement: viewportElement,
-            appPID: appPID,
+            backend: backend,
             blockStart: orderedStart,
             blockEnd: orderedEnd,
             blockText: rawSelection,
@@ -352,6 +461,144 @@ public struct TextMarkerAdapter: DocumentAdapter {
             asyncWordSpans: true
         )
         return (fallback, orderedEnd, nil)
+    }
+
+    /// Walk `[pStart, pEnd]` when it starts inside or spans a WebKit KaTeX `AXDocumentMath`
+    /// element so duplicate `.katex-mathml` tokens are omitted while keeping exact per-fragment
+    /// marker ranges for word highlighting. Returns `nil` when no duplicate MathML is present.
+    private func deduplicateInitialWebKitMathRange<B: TextMarkerBackend>(
+        backend: B,
+        pStart: B.Marker,
+        pEnd: B.Marker,
+        rawExpandedText: String,
+        orderedStart: B.Marker,
+        originChain: [(element: B.Element, descriptor: AXNodeDescriptor)]
+    ) -> (fragments: [InlineBlockFragment<B.Marker>], combinedText: String, endMarker: B.Marker, lastRawText: String, selStartUTF16: Int)? {
+        guard !backend.capabilities.isGeckoStyle, backend.capabilities.supportsUnorderedRange else { return nil }
+
+        // Case 1: Selection starts and ends within a single `AXDocumentMath` paragraph step
+        // (e.g. user selected just `O` or `n` inside a KaTeX equation). Jump directly onto the
+        // following `.katex-html` visual step so reading starts cleanly at the equation.
+        if !rawExpandedText.contains("\n") || rawExpandedText.trimmingCharacters(in: .whitespacesAndNewlines).count <= 12 {
+            let (skipRes, _) = TextMarkerOps.skipDuplicateWebKitMathMLIfPresent(
+                in: originChain,
+                backend: backend,
+                currentStepEnd: pEnd
+            )
+            if let skip = skipRes,
+               !TextMarkerOps.isMarkerAtOrBefore(skip.nextStepEnd, pEnd, on: backend) {
+                let frag = InlineBlockFragment(
+                    startMarker: skip.nextStepBase,
+                    endMarker: skip.nextStepEnd,
+                    rawText: skip.nextStepText,
+                    utf16Offset: 0,
+                    isMath: false
+                )
+                return ([frag], skip.nextStepText, skip.nextStepEnd, skip.nextStepText, 0)
+            }
+        }
+
+        // Case 2: Expanded selection contains `\n` and spans multiple paragraph steps (e.g. the user
+        // selected a whole sentence or bullet containing one or more KaTeX equations).
+        guard rawExpandedText.contains("\n") else { return nil }
+        let firstStep = TextMarkerOps.tryStepNextParagraph(from: pStart, on: backend)
+        guard let firstNext = firstStep.nextMarker,
+              firstNext != pEnd,
+              TextMarkerOps.isMarkerStrictlyAfter(pEnd, firstNext, on: backend) else {
+            return nil
+        }
+
+        var entries: [(start: B.Marker, end: B.Marker, piece: InlineBlockCoalescer.Piece)] = []
+        var cur = pStart
+        var checkedMathEl: B.Element? = nil
+        var skippedAnyDuplicate = false
+        var selStartFragIdx: Int? = nil
+        var selStartLocalUTF16 = 0
+        var snapSelStartToNext = false
+
+        for _ in 0..<200 {
+            if cur == pEnd || !TextMarkerOps.isMarkerStrictlyAfter(pEnd, cur, on: backend) {
+                break
+            }
+            let step = TextMarkerOps.tryStepNextParagraph(from: cur, on: backend)
+            guard let rawNext = step.nextMarker, rawNext != cur else { break }
+
+            let stepEnd = TextMarkerOps.isMarkerAtOrBefore(rawNext, pEnd, on: backend) ? rawNext : pEnd
+            if !TextMarkerOps.isMarkerStrictlyAfter(stepEnd, step.stepBase, on: backend) {
+                cur = stepEnd
+                continue
+            }
+
+            let probe = TextMarkerOps.probeMarker(in: backend, stepBase: step.stepBase, stepEnd: stepEnd)
+            let chain: [(element: B.Element, descriptor: AXNodeDescriptor)]
+            if let node = backend.element(for: probe) {
+                chain = backend.ancestorChain(for: node, maxDepth: 32)
+            } else {
+                chain = []
+            }
+            let descriptors = chain.map(\.descriptor)
+
+            let (skipRes, updatedChecked) = TextMarkerOps.skipDuplicateWebKitMathMLIfPresent(
+                in: chain,
+                backend: backend,
+                currentStepEnd: stepEnd,
+                skipIfElementEquals: checkedMathEl
+            )
+            checkedMathEl = updatedChecked
+            if let skip = skipRes,
+               TextMarkerOps.isMarkerAtOrBefore(skip.mathEndMarker, pEnd, on: backend) {
+                skippedAnyDuplicate = true
+                if selStartFragIdx == nil
+                    && TextMarkerOps.isMarkerAtOrBefore(orderedStart, skip.mathEndMarker, on: backend) {
+                    snapSelStartToNext = true
+                }
+                cur = skip.mathEndMarker
+                continue
+            }
+
+            let stepText = backend.string(from: step.stepBase, to: stepEnd) ?? ""
+            let stepIsMath = InlineBlockCoalescer.isMathFragment(text: stepText, ancestors: descriptors)
+
+            if selStartFragIdx == nil {
+                if snapSelStartToNext {
+                    selStartFragIdx = entries.count
+                    selStartLocalUTF16 = 0
+                    snapSelStartToNext = false
+                } else if TextMarkerOps.isMarkerAtOrBefore(orderedStart, stepEnd, on: backend) {
+                    selStartFragIdx = entries.count
+                    if TextMarkerOps.isMarkerAtOrBefore(orderedStart, step.stepBase, on: backend) {
+                        selStartLocalUTF16 = 0
+                    } else {
+                        let preS = backend.string(from: step.stepBase, to: orderedStart) ?? ""
+                        selStartLocalUTF16 = preS.utf16.count
+                    }
+                }
+            }
+
+            entries.append((step.stepBase, stepEnd, InlineBlockCoalescer.Piece(text: stepText, isMath: stepIsMath, hadGapWhitespace: false)))
+            cur = stepEnd
+        }
+
+        guard skippedAnyDuplicate, !entries.isEmpty else { return nil }
+        let joined = InlineBlockCoalescer.join(entries.map(\.piece))
+        var fragments: [InlineBlockFragment<B.Marker>] = []
+        fragments.reserveCapacity(entries.count)
+        for (idx, entry) in entries.enumerated() {
+            fragments.append(InlineBlockFragment(
+                startMarker: entry.start,
+                endMarker: entry.end,
+                rawText: entry.piece.text,
+                utf16Offset: joined.offsets[idx],
+                isMath: entry.piece.isMath
+            ))
+        }
+        let selUTF16: Int
+        if let fIdx = selStartFragIdx, fIdx < joined.offsets.count {
+            selUTF16 = min(joined.combined.utf16.count, joined.offsets[fIdx] + selStartLocalUTF16)
+        } else {
+            selUTF16 = 0
+        }
+        return (fragments, joined.combined, pEnd, entries.last!.piece.text, selUTF16)
     }
 
     /// Sanity check that `AXParagraphTextMarkerRangeForTextMarker` returned a paragraph that actually
@@ -363,7 +610,7 @@ public struct TextMarkerAdapter: DocumentAdapter {
         return expNorm.contains(selHead)
     }
 
-    // MARK: - Marker Target & Order Normalization
+    // MARK: - Live AX Marker Target Resolution
 
     private func resolveActiveSelection(
         appEl: AXUIElement
@@ -467,48 +714,41 @@ public struct TextMarkerAdapter: DocumentAdapter {
         return nil
     }
 
-    private func normalizeMarkerOrder(
-        target: AXUIElement,
-        markerRange: AXTextMarkerRange,
-        selectionText: String,
-        capabilities: TextMarkerCapabilities = .standard
-    ) -> (AXTextMarker, AXTextMarker) {
-        let rawStart = AXTextMarkerRangeCopyStartMarker(markerRange)
-        let rawEnd = AXTextMarkerRangeCopyEndMarker(markerRange)
+    // MARK: - Marker Order Normalization
+
+    private func normalizeMarkerOrder<B: TextMarkerBackend>(
+        backend: B,
+        rawStart: B.Marker,
+        rawEnd: B.Marker,
+        selectionText: String
+    ) -> (B.Marker, B.Marker) {
+        let capabilities = backend.capabilities
 
         // 1. Gecko global index comparison
         if capabilities.supportsIndexForMarker,
-           let sIdx = TextMarkerOps.markerIndex(rawStart, on: target, capabilities: capabilities),
-           let eIdx = TextMarkerOps.markerIndex(rawEnd, on: target, capabilities: capabilities),
+           let sIdx = TextMarkerOps.markerIndex(rawStart, on: backend),
+           let eIdx = TextMarkerOps.markerIndex(rawEnd, on: backend),
            sIdx != eIdx {
             return sIdx > eIdx ? (rawEnd, rawStart) : (rawStart, rawEnd)
         }
 
         // 2. Single-IPC unordered marker range ordering (Chromium/WebKit/Gecko)
         if capabilities.supportsUnorderedRange,
-           let ordered = AXHelpers.asTextMarkerRange(
-               AXHelpers.copyParamAttr(
-                   target,
-                   "AXTextMarkerRangeForUnorderedTextMarkers",
-                   param: [rawStart, rawEnd] as CFArray
-               )
-           ) {
-            let ordStart = AXTextMarkerRangeCopyStartMarker(ordered)
-            let ordEnd = AXTextMarkerRangeCopyEndMarker(ordered)
-            return (ordStart, ordEnd)
+           let ordered = backend.orderedRange(of: rawStart, and: rawEnd) {
+            return (ordered.start, ordered.end)
         }
 
         // 3. Fallback: forward text prefix sampling
         let selHead = firstAlnumPrefix(selectionText, maxChars: 16)
         guard !selHead.isEmpty else { return (rawStart, rawEnd) }
 
-        let startSample = sampleForwardText(target: target, from: rawStart, wordSteps: 3, capabilities: capabilities)
+        let startSample = sampleForwardText(backend: backend, from: rawStart, wordSteps: 3)
         let startMatches = !startSample.isEmpty && (startSample.hasPrefix(selHead) || selHead.hasPrefix(startSample))
         if startMatches {
             return (rawStart, rawEnd)
         }
 
-        let endSample = sampleForwardText(target: target, from: rawEnd, wordSteps: 3, capabilities: capabilities)
+        let endSample = sampleForwardText(backend: backend, from: rawEnd, wordSteps: 3)
         let endMatches = !endSample.isEmpty && (endSample.hasPrefix(selHead) || selHead.hasPrefix(endSample))
         if endMatches {
             return (rawEnd, rawStart)
@@ -517,19 +757,17 @@ public struct TextMarkerAdapter: DocumentAdapter {
         return (rawStart, rawEnd)
     }
 
-    private func sampleForwardText(
-        target: AXUIElement,
-        from marker: AXTextMarker,
-        wordSteps: Int,
-        capabilities: TextMarkerCapabilities = .standard
+    private func sampleForwardText<B: TextMarkerBackend>(
+        backend: B,
+        from marker: B.Marker,
+        wordSteps: Int
     ) -> String {
         var cur = marker
         var collected = ""
         for _ in 0..<wordSteps {
-            guard let (ws, we) = TextMarkerOps.nextWordStep(from: cur, on: target, capabilities: capabilities),
-                  !CFEqual(we, cur) else { break }
-            let r = AXTextMarkerRangeCreate(kCFAllocatorDefault, ws, we)
-            if let s = AXHelpers.copyParamAttr(target, "AXStringForTextMarkerRange", param: r) as? String {
+            guard let (ws, we) = TextMarkerOps.nextWordStep(from: cur, on: backend),
+                  we != cur else { break }
+            if let s = backend.string(from: ws, to: we) {
                 collected += s
             }
             cur = we
